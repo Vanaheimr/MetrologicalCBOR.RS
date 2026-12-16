@@ -10,6 +10,10 @@ readme = "README.md"
 keywords = ["cbor", "metrology", "units", "uncertainty", "mcbor"]
 categories = ["encoding", "science"]
 
+[features]
+default = ["std"]
+std = []
+
 [lib]
 name = "metrological_cbor"
 path = "src/lib.rs"
@@ -17,5 +21,11 @@ path = "src/lib.rs"
 [[bin]]
 name = "mcbor-conformance"
 path = "src/bin/mcbor-conformance.rs"
+required-features = ["std"]
+
+[[example]]
+name = "benchmark"
+path = "examples/benchmark.rs"
+required-features = ["std"]
 
 [dependencies]

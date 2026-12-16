@@ -1,7 +1,11 @@
 //! Immutable unit registries. A private ID has meaning only within its registry.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock};
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use std::sync::OnceLock;
 
 use crate::errors::{Error, ErrorCode, Result};
 use crate::units::{Unit, STANDARD_ALIASES};
@@ -39,6 +43,10 @@ impl NamedUnit {
     pub fn is_celsius(&self) -> bool {
         matches!(self, NamedUnit::Standard(Unit::Celsius))
     }
+
+    pub fn is_affine(&self) -> bool {
+        self.is_celsius()
+    }
 }
 
 impl From<Unit> for NamedUnit {
@@ -50,7 +58,7 @@ impl From<Unit> for NamedUnit {
 #[derive(Debug)]
 struct RegistryInner {
     units: BTreeMap<u16, NamedUnit>,
-    symbols: HashMap<String, u16>,
+    symbols: BTreeMap<String, u16>,
 }
 
 /// An immutable unit registry.
@@ -62,28 +70,37 @@ pub struct UnitRegistry {
     inner: Arc<RegistryInner>,
 }
 
+#[cfg(feature = "std")]
 static STANDARD_REGISTRY: OnceLock<UnitRegistry> = OnceLock::new();
 
 impl Default for UnitRegistry {
     fn default() -> Self {
-        Self::standard().clone()
+        Self::new()
     }
 }
 
 impl UnitRegistry {
     /// Return a reference to the shared standard registry containing the 50 specification units.
+    #[cfg(feature = "std")]
     pub fn standard() -> &'static Self {
         STANDARD_REGISTRY.get_or_init(Self::build_standard)
     }
 
-    /// Create a fresh registry with the 50 standard units.
+    /// Create a fresh registry with the 50 standard units (works in `no_std`).
     pub fn new() -> Self {
-        Self::standard().clone()
+        #[cfg(feature = "std")]
+        {
+            Self::standard().clone()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Self::build_standard()
+        }
     }
 
     fn build_standard() -> Self {
         let mut units = BTreeMap::new();
-        let mut symbols = HashMap::new();
+        let mut symbols = BTreeMap::new();
         for &u in Unit::ALL {
             units.insert(u.id(), NamedUnit::Standard(u));
             symbols.insert(u.symbol().to_string(), u.id());
@@ -145,7 +162,7 @@ impl UnitRegistry {
             return Err(Error::new(ErrorCode::Unit, "unit ID already registered"));
         }
         let mut symbols = self.inner.symbols.clone();
-        for &token in std::iter::once(&symbol).chain(aliases.iter()) {
+        for &token in core::iter::once(&symbol).chain(aliases.iter()) {
             if !is_valid_unit_token(token) {
                 return Err(Error::new(ErrorCode::Unit, "invalid unit spelling"));
             }

@@ -1,21 +1,96 @@
-//! Exact CBOR <-> JSON text conversion (metrological-text.md §3).
+//! Exact CBOR <-> JSON text conversion (metrological-text.md §3) and RFC 6901 JSON Pointers.
 
-use std::collections::HashSet;
+use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::bigint::BigInt;
-use crate::cbor::{encode, CborValue, DecodeLimits};
+use crate::cbor::{diagnostic, encode, to_hex_lower, CborValue, DecodeLimits};
 use crate::decimal::{format_decimal_parts, parse_decimal_parts, MAX_DOCUMENT_EXPONENT};
 use crate::errors::{Error, ErrorCode, Result};
 use crate::model::{extract_wire_decimal_parts, METROLOGICAL_TAG};
 use crate::registry::UnitRegistry;
-use crate::text::{parse_tag, render_tag};
+use crate::text::{parse_tag, render_tag_with_options, FormatOptions};
 
 /// 0001-01-01T00:00:00.000Z in milliseconds since 1970-01-01T00:00:00.000Z.
 const FIRST_INSTANT_MS: i64 = -62_135_596_800_000;
 /// 9999-12-31T23:59:59.999Z in milliseconds since 1970-01-01T00:00:00.000Z.
 const LAST_INSTANT_MS: i64 = 253_402_300_799_999;
 
-/// Controls which JSON string values are parsed as Metrological CBOR readings.
+/// One segment of a JSON document path (object member name or array index).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum JsonPathSegment {
+    Key(String),
+    Index(usize),
+}
+
+/// Format a path as an RFC 6901 JSON Pointer (`""` for root, `"/a/0/b~1c"`).
+pub fn to_json_pointer(path: &[JsonPathSegment]) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for seg in path {
+        out.push('/');
+        match seg {
+            JsonPathSegment::Index(i) => {
+                use core::fmt::Write;
+                let _ = write!(out, "{i}");
+            }
+            JsonPathSegment::Key(k) => {
+                for ch in k.chars() {
+                    match ch {
+                        '~' => out.push_str("~0"),
+                        '/' => out.push_str("~1"),
+                        c => out.push(c),
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse an RFC 6901 JSON Pointer into unescaped reference tokens.
+pub fn parse_json_pointer(pointer: &str) -> Result<Vec<String>> {
+    if pointer.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(rest) = pointer.strip_prefix('/') else {
+        return Err(Error::new(
+            ErrorCode::Json,
+            "JSON Pointer must be empty or start with '/'",
+        ));
+    };
+    let mut tokens = Vec::new();
+    for raw in rest.split('/') {
+        let mut token = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '~' {
+                match chars.next() {
+                    Some('0') => token.push('~'),
+                    Some('1') => token.push('/'),
+                    _ => {
+                        return Err(Error::new(
+                            ErrorCode::Json,
+                            "invalid escape sequence in JSON Pointer",
+                        ));
+                    }
+                }
+            } else {
+                token.push(ch);
+            }
+        }
+        tokens.push(token);
+    }
+    Ok(tokens)
+}
+
+/// Simple reading detection mode for JSON -> CBOR conversion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadingMode {
     /// Default per metrological-text.md §3.2: examine no strings.
@@ -25,25 +100,131 @@ pub enum ReadingMode {
     Auto,
 }
 
-/// Convert a decoded CBOR data item into exact compact JSON text.
+/// Policy controlling which JSON string values are converted to tag 44252 readings.
+pub enum ReadingPolicy<'a> {
+    /// Examine no strings (default per metrological-text.md §3.2).
+    None,
+    /// Try every non-key string; non-matching strings stay plain text.
+    Auto,
+    /// Convert strings at the listed RFC 6901 JSON Pointer paths (e.g. `"/energy"`, `"/items/0"`).
+    ///
+    /// Because the caller explicitly declared these paths to hold readings, an
+    /// invalid reading string at a matching path returns an error instead of
+    /// silently staying text.
+    Pointers(&'a [&'a str]),
+    /// Decide per `(string_value, json_pointer)` via a caller-supplied predicate.
+    ///
+    /// When the predicate returns `true`, parse failure is returned as an error.
+    Predicate(&'a dyn Fn(&str, &str) -> bool),
+}
+
+impl From<ReadingMode> for ReadingPolicy<'static> {
+    fn from(mode: ReadingMode) -> Self {
+        match mode {
+            ReadingMode::None => ReadingPolicy::None,
+            ReadingMode::Auto => ReadingPolicy::Auto,
+        }
+    }
+}
+
+/// How CBOR byte strings are represented in JSON (metrological-text.md §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BytesEncoding {
+    /// Unpadded Base64URL (RFC 4648 §5) — specification default.
+    #[default]
+    Base64Url,
+    /// Standard padded Base64 (RFC 4648 §4).
+    Base64,
+    /// Lowercase hexadecimal.
+    Hex,
+    /// Reject byte strings.
+    Error,
+}
+
+/// How non-text CBOR map keys are handled during CBOR -> JSON conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapKeyMode {
+    /// Reject non-text map keys (specification default).
+    #[default]
+    Error,
+    /// Render non-text keys (`int`, `bool`, `null`, `bytes`) in RFC 8949 diagnostic notation.
+    Stringify,
+}
+
+/// How binary floating-point numbers outside readings are handled during CBOR -> JSON conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FloatMode {
+    /// Emit JSON numbers with a decimal point or exponent (e.g. `1.0`).
+    #[default]
+    Number,
+    /// Reject binary floats.
+    Error,
+}
+
+/// How CBOR tags outside the specification profile are handled during CBOR -> JSON conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnknownTagMode {
+    /// Reject unknown tags (specification default).
+    #[default]
+    Error,
+    /// Render unknown tags as RFC 8949 §8 diagnostic notation strings.
+    Diagnostic,
+}
+
+/// Configuration for CBOR -> JSON text conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToJsonOptions {
+    pub bytes: BytesEncoding,
+    pub map_keys: MapKeyMode,
+    pub floats: FloatMode,
+    pub unknown_tags: UnknownTagMode,
+    pub text: FormatOptions,
+    pub max_depth: usize,
+}
+
+impl Default for ToJsonOptions {
+    fn default() -> Self {
+        Self {
+            bytes: BytesEncoding::Base64Url,
+            map_keys: MapKeyMode::Error,
+            floats: FloatMode::Number,
+            unknown_tags: UnknownTagMode::Error,
+            text: FormatOptions::default(),
+            max_depth: DecodeLimits::DEFAULT.max_depth,
+        }
+    }
+}
+
+/// Convert a decoded CBOR data item into exact compact JSON text with default options.
 pub fn to_json(item: &CborValue) -> Result<String> {
-    to_json_with_registry(item, UnitRegistry::standard())
+    let reg = UnitRegistry::new();
+    to_json_with_options(item, &ToJsonOptions::default(), &reg)
 }
 
 /// Convert a decoded CBOR data item into exact compact JSON text using `registry`.
 pub fn to_json_with_registry(item: &CborValue, registry: &UnitRegistry) -> Result<String> {
+    to_json_with_options(item, &ToJsonOptions::default(), registry)
+}
+
+/// Convert a decoded CBOR data item into exact compact JSON text with full options.
+pub fn to_json_with_options(
+    item: &CborValue,
+    options: &ToJsonOptions,
+    registry: &UnitRegistry,
+) -> Result<String> {
     let mut out = String::new();
-    write_json(item, registry, 0, &mut out)?;
+    write_json(item, options, registry, 0, &mut out)?;
     Ok(out)
 }
 
 fn write_json(
     item: &CborValue,
+    options: &ToJsonOptions,
     registry: &UnitRegistry,
     depth: usize,
     out: &mut String,
 ) -> Result<()> {
-    if depth > DecodeLimits::DEFAULT.max_depth {
+    if depth > options.max_depth {
         return Err(Error::new(ErrorCode::Depth, "JSON depth limit"));
     }
     match item {
@@ -60,8 +241,18 @@ fn write_json(
             Ok(())
         }
         CborValue::Float(v) => {
+            if options.floats == FloatMode::Error {
+                return Err(Error::new(
+                    ErrorCode::Json,
+                    "binary float disallowed by options",
+                ));
+            }
             if !v.is_finite() {
                 return Err(Error::new(ErrorCode::Json, "non-finite float"));
+            }
+            if v.to_bits() == (-0.0f64).to_bits() {
+                out.push_str("-0.0");
+                return Ok(());
             }
             let s = v.to_string();
             out.push_str(&s);
@@ -74,37 +265,49 @@ fn write_json(
             write_json_string(s, out);
             Ok(())
         }
-        CborValue::Bytes(b) => {
-            write_json_string(&base64url_encode_no_pad(b), out);
-            Ok(())
-        }
+        CborValue::Bytes(b) => match options.bytes {
+            BytesEncoding::Base64Url => {
+                write_json_string(&base64url_encode(b), out);
+                Ok(())
+            }
+            BytesEncoding::Base64 => {
+                write_json_string(&base64_encode(b), out);
+                Ok(())
+            }
+            BytesEncoding::Hex => {
+                write_json_string(&to_hex_lower(b), out);
+                Ok(())
+            }
+            BytesEncoding::Error => Err(Error::new(
+                ErrorCode::Json,
+                "byte string disallowed by options",
+            )),
+        },
         CborValue::Array(items) => {
             out.push('[');
             for (i, v) in items.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                write_json(v, registry, depth + 1, out)?;
+                write_json(v, options, registry, depth + 1, out)?;
             }
             out.push(']');
             Ok(())
         }
         CborValue::Map(entries) => {
             out.push('{');
-            let mut seen = HashSet::with_capacity(entries.len());
+            let mut seen: BTreeSet<String> = BTreeSet::new();
             for (i, (k, v)) in entries.iter().enumerate() {
-                let CborValue::Text(key_str) = k else {
-                    return Err(Error::new(ErrorCode::Json, "non-text JSON key"));
-                };
-                if !seen.insert(key_str.as_str()) {
+                let key_str = map_key_text(k, options.map_keys)?;
+                if !seen.insert(key_str.clone()) {
                     return Err(Error::new(ErrorCode::DuplicateKey, "duplicate JSON key"));
                 }
                 if i > 0 {
                     out.push(',');
                 }
-                write_json_string(key_str, out);
+                write_json_string(&key_str, out);
                 out.push(':');
-                write_json(v, registry, depth + 1, out)?;
+                write_json(v, options, registry, depth + 1, out)?;
             }
             out.push('}');
             Ok(())
@@ -116,11 +319,11 @@ fn write_json(
                 Ok(())
             }
             METROLOGICAL_TAG => {
-                let text = render_tag(item, registry)?;
+                let text = render_tag_with_options(item, registry, options.text)?;
                 write_json_string(&text, out);
                 Ok(())
             }
-            55799 => write_json(inner, registry, depth + 1, out),
+            55799 => write_json(inner, options, registry, depth + 1, out),
             1 => {
                 let iso = format_epoch(inner)?;
                 write_json_string(&iso, out);
@@ -143,11 +346,33 @@ fn write_json(
                 write_json_string(s, out);
                 Ok(())
             }
-            _ => Err(Error::new(ErrorCode::Json, "unsupported tag")),
+            _ => match options.unknown_tags {
+                UnknownTagMode::Error => Err(Error::new(ErrorCode::Json, "unsupported tag")),
+                UnknownTagMode::Diagnostic => {
+                    write_json_string(&diagnostic(item), out);
+                    Ok(())
+                }
+            },
         },
         CborValue::Undefined | CborValue::Simple(_) => {
             Err(Error::new(ErrorCode::Json, "unsupported CBOR simple value"))
         }
+    }
+}
+
+fn map_key_text(key: &CborValue, mode: MapKeyMode) -> Result<String> {
+    if let CborValue::Text(s) = key {
+        return Ok(s.clone());
+    }
+    if mode == MapKeyMode::Error {
+        return Err(Error::new(ErrorCode::Json, "non-text JSON key"));
+    }
+    match key {
+        CborValue::Int(n) => Ok(n.to_string()),
+        CborValue::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
+        CborValue::Null => Ok("null".to_string()),
+        CborValue::Bytes(b) => Ok(format!("h'{}'", to_hex_lower(b))),
+        _ => Err(Error::new(ErrorCode::Json, "non-text JSON key")),
     }
 }
 
@@ -170,13 +395,27 @@ pub(crate) fn write_json_string(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
+                use core::fmt::Write;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
     }
     out.push('"');
+}
+
+/// Round a non-negative finite `f64` (< 2^64) to nearest integer, halves away from zero (`no_std`).
+fn round_non_neg_half_away(x: f64) -> i128 {
+    // IEEE 754 binary64 values >= 2^52 have no fractional part.
+    if x >= 4_503_599_627_370_496.0 {
+        return x as i128;
+    }
+    let truncated = x as u64;
+    let mut res = truncated as i128;
+    if x - (truncated as f64) >= 0.5 {
+        res += 1;
+    }
+    res
 }
 
 fn format_epoch(inner: &CborValue) -> Result<String> {
@@ -186,7 +425,7 @@ fn format_epoch(inner: &CborValue) -> Result<String> {
                 .to_i64()
                 .ok_or_else(|| Error::new(ErrorCode::Json, "epoch outside supported range"))?;
             let ms = (secs as i128) * 1000;
-            if ms < FIRST_INSTANT_MS as i128 || ms > LAST_INSTANT_MS as i128 {
+            if !(FIRST_INSTANT_MS as i128..=LAST_INSTANT_MS as i128).contains(&ms) {
                 return Err(Error::new(ErrorCode::Json, "epoch outside supported range"));
             }
             ms as i64
@@ -195,15 +434,11 @@ fn format_epoch(inner: &CborValue) -> Result<String> {
             if !s.is_finite() || *s < -62_135_596_801.0 || *s > 253_402_300_800.0 {
                 return Err(Error::new(ErrorCode::Json, "epoch outside supported range"));
             }
-            let scaled = s.abs() * 1_000_000.0;
-            let floored = scaled.floor();
-            let mut micros = floored as i128;
-            if scaled - floored >= 0.5 {
-                micros += 1;
-            }
+            let scaled = (if *s < 0.0 { -*s } else { *s }) * 1_000_000.0;
+            let micros = round_non_neg_half_away(scaled);
             let signed_micros = if *s < 0.0 { -micros } else { micros };
             let ms = signed_micros.div_euclid(1000);
-            if ms < FIRST_INSTANT_MS as i128 || ms > LAST_INSTANT_MS as i128 {
+            if !(FIRST_INSTANT_MS as i128..=LAST_INSTANT_MS as i128).contains(&ms) {
                 return Err(Error::new(ErrorCode::Json, "epoch outside supported range"));
             }
             ms as i64
@@ -219,7 +454,6 @@ fn format_epoch(inner: &CborValue) -> Result<String> {
     let minute = (sec_of_day % 3600) / 60;
     let second = sec_of_day % 60;
 
-    // Howard Hinnant's exact civil-from-days algorithm (Gregorian proleptic).
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -244,7 +478,8 @@ fn format_uuid(b: &[u8]) -> String {
     )
 }
 
-fn base64url_encode_no_pad(bytes: &[u8]) -> String {
+/// Encode bytes as unpadded Base64URL (RFC 4648 Section 5).
+pub fn base64url_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
     for chunk in bytes.chunks(3) {
@@ -264,15 +499,70 @@ fn base64url_encode_no_pad(bytes: &[u8]) -> String {
     out
 }
 
+/// Decode an unpadded Base64URL string (RFC 4648 Section 5).
+pub fn base64url_decode(text: &str) -> Result<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return Err(Error::new(ErrorCode::Json, "invalid base64url length"));
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut held: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in bytes {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return Err(Error::new(ErrorCode::Json, "invalid base64url character")),
+        };
+        held = (held << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((held >> bits) & 0xFF) as u8);
+        }
+    }
+    if bits > 0 && (held & ((1 << bits) - 1)) != 0 {
+        return Err(Error::new(
+            ErrorCode::Json,
+            "non-zero trailing base64url bits",
+        ));
+    }
+    Ok(out)
+}
+
+/// Encode bytes as standard padded Base64 (RFC 4648 Section 4).
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Convert JSON text to deterministic CBOR bytes using default options
 /// (`ReadingMode::None`, default limits, standard registry).
 pub fn from_json(text: &str) -> Result<Vec<u8>> {
-    from_json_with_options(
-        text,
-        ReadingMode::None,
-        &DecodeLimits::DEFAULT,
-        UnitRegistry::standard(),
-    )
+    let reg = UnitRegistry::new();
+    from_json_with_options(text, ReadingMode::None, &DecodeLimits::DEFAULT, &reg)
 }
 
 /// Convert JSON text to deterministic CBOR bytes with explicit reading mode,
@@ -283,7 +573,18 @@ pub fn from_json_with_options(
     limits: &DecodeLimits,
     registry: &UnitRegistry,
 ) -> Result<Vec<u8>> {
-    let val = from_json_value(text, mode, limits, registry)?;
+    from_json_with_policy(text, mode.into(), limits, registry)
+}
+
+/// Convert JSON text to deterministic CBOR bytes using a full [`ReadingPolicy`]
+/// (including RFC 6901 JSON Pointer paths or custom predicates).
+pub fn from_json_with_policy(
+    text: &str,
+    policy: ReadingPolicy<'_>,
+    limits: &DecodeLimits,
+    registry: &UnitRegistry,
+) -> Result<Vec<u8>> {
+    let val = from_json_value_with_policy(text, policy, limits, registry)?;
     encode(&val)
 }
 
@@ -294,15 +595,41 @@ pub fn from_json_value(
     limits: &DecodeLimits,
     registry: &UnitRegistry,
 ) -> Result<CborValue> {
+    from_json_value_with_policy(text, mode.into(), limits, registry)
+}
+
+/// Parse exact JSON text into a `CborValue` tree using a full [`ReadingPolicy`].
+pub fn from_json_value_with_policy(
+    text: &str,
+    policy: ReadingPolicy<'_>,
+    limits: &DecodeLimits,
+    registry: &UnitRegistry,
+) -> Result<CborValue> {
     if let Some(max_in) = limits.max_input_bytes {
         if text.len() > max_in {
             return Err(Error::new(ErrorCode::Input, "JSON input limit"));
         }
     }
+    let pointer_set: Option<BTreeSet<&str>> = match policy {
+        ReadingPolicy::Pointers(list) => {
+            for &p in list {
+                parse_json_pointer(p)?;
+            }
+            Some(list.iter().copied().collect())
+        }
+        _ => None,
+    };
+    let track_path = matches!(
+        policy,
+        ReadingPolicy::Pointers(_) | ReadingPolicy::Predicate(_)
+    );
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         pos: 0,
-        mode,
+        policy,
+        pointer_set,
+        track_path,
+        path: Vec::new(),
         limits,
         registry,
         remaining: limits.max_items,
@@ -319,7 +646,10 @@ pub fn from_json_value(
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
-    mode: ReadingMode,
+    policy: ReadingPolicy<'a>,
+    pointer_set: Option<BTreeSet<&'a str>>,
+    track_path: bool,
+    path: Vec<JsonPathSegment>,
     limits: &'a DecodeLimits,
     registry: &'a UnitRegistry,
     remaining: usize,
@@ -360,9 +690,28 @@ impl<'a> JsonParser<'a> {
                 if s.len() > self.limits.max_string_bytes {
                     return Err(Error::new(ErrorCode::String, "JSON string limit"));
                 }
-                if self.mode == ReadingMode::Auto && !is_key {
-                    if let Ok(tag) = parse_tag(&s, self.registry) {
-                        return Ok(tag);
+                if !is_key {
+                    match self.policy {
+                        ReadingPolicy::None => {}
+                        ReadingPolicy::Auto => {
+                            if let Ok(tag) = parse_tag(&s, self.registry) {
+                                return Ok(tag);
+                            }
+                        }
+                        ReadingPolicy::Pointers(_) => {
+                            let ptr = to_json_pointer(&self.path);
+                            if let Some(ref set) = self.pointer_set {
+                                if set.contains(ptr.as_str()) {
+                                    return parse_tag(&s, self.registry);
+                                }
+                            }
+                        }
+                        ReadingPolicy::Predicate(pred) => {
+                            let ptr = to_json_pointer(&self.path);
+                            if pred(&s, &ptr) {
+                                return parse_tag(&s, self.registry);
+                            }
+                        }
                     }
                 }
                 Ok(CborValue::Text(s))
@@ -395,10 +744,18 @@ impl<'a> JsonParser<'a> {
             return Ok(CborValue::Array(items));
         }
         loop {
-            if items.len() >= self.limits.max_array_items {
+            let idx = items.len();
+            if idx >= self.limits.max_array_items {
                 return Err(Error::new(ErrorCode::Array, "JSON array limit"));
             }
-            items.push(self.parse_value(depth + 1, false)?);
+            if self.track_path {
+                self.path.push(JsonPathSegment::Index(idx));
+            }
+            let item = self.parse_value(depth + 1, false);
+            if self.track_path {
+                self.path.pop();
+            }
+            items.push(item?);
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -418,7 +775,7 @@ impl<'a> JsonParser<'a> {
         self.pos += 1; // '{'
         self.skip_ws();
         let mut entries = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
             return Ok(CborValue::Map(entries));
@@ -444,8 +801,14 @@ impl<'a> JsonParser<'a> {
             }
             self.pos += 1;
             self.skip_ws();
-            let val = self.parse_value(depth + 1, false)?;
-            entries.push((CborValue::Text(key), val));
+            if self.track_path {
+                self.path.push(JsonPathSegment::Key(key.clone()));
+            }
+            let val = self.parse_value(depth + 1, false);
+            if self.track_path {
+                self.path.pop();
+            }
+            entries.push((CborValue::Text(key), val?));
             self.skip_ws();
             match self.peek() {
                 Some(b',') => {
@@ -470,7 +833,7 @@ impl<'a> JsonParser<'a> {
             let b = self.bytes[self.pos];
             if b == b'"' {
                 if chunk_start < self.pos {
-                    let s = std::str::from_utf8(&self.bytes[chunk_start..self.pos])
+                    let s = core::str::from_utf8(&self.bytes[chunk_start..self.pos])
                         .map_err(|_| Error::new(ErrorCode::Utf8, "invalid UTF-8"))?;
                     out.push_str(s);
                 }
@@ -482,7 +845,7 @@ impl<'a> JsonParser<'a> {
             }
             if b == b'\\' {
                 if chunk_start < self.pos {
-                    let s = std::str::from_utf8(&self.bytes[chunk_start..self.pos])
+                    let s = core::str::from_utf8(&self.bytes[chunk_start..self.pos])
                         .map_err(|_| Error::new(ErrorCode::Utf8, "invalid UTF-8"))?;
                     out.push_str(s);
                 }
@@ -512,7 +875,8 @@ impl<'a> JsonParser<'a> {
                             if !(0xDC00..=0xDFFF).contains(&u2) {
                                 return Err(Error::new(ErrorCode::Utf8, "unpaired surrogate"));
                             }
-                            let cp = 0x10000 + (((u1 as u32) - 0xD800) << 10) + ((u2 as u32) - 0xDC00);
+                            let cp =
+                                0x10000 + (((u1 as u32) - 0xD800) << 10) + ((u2 as u32) - 0xDC00);
                             let ch = char::from_u32(cp)
                                 .ok_or_else(|| Error::new(ErrorCode::Utf8, "invalid code point"))?;
                             out.push(ch);
@@ -576,7 +940,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let token = std::str::from_utf8(&self.bytes[start..self.pos])
+        let token = core::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| Error::new(ErrorCode::Json, "malformed JSON number"))?;
         let (coeff, exp) = parse_decimal_parts(token, MAX_DOCUMENT_EXPONENT, false)?;
         if exp < 0 {

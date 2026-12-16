@@ -1,8 +1,10 @@
 //! Exact scale-preserving decimal numbers for Metrological CBOR.
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::str::FromStr;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
+use core::str::FromStr;
 
 use crate::bigint::BigInt;
 use crate::errors::{Error, ErrorCode, Result};
@@ -16,12 +18,28 @@ pub const MAX_EXPONENT: i32 = 10_000;
 /// Maximum magnitude of the decimal exponent in document-level tag 4 values.
 pub const MAX_DOCUMENT_EXPONENT: i32 = 65_536;
 
+/// Rounding mode for explicit decimal division (e.g. computing standard uncertainty `u = U / k`).
+///
+/// There is intentionally no default: rounding a metrological quotient is a
+/// conscious caller decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoundingMode {
+    /// Round to nearest, ties to even (the GUM's usual choice).
+    HalfEven,
+    /// Round to nearest, ties away from zero.
+    HalfUp,
+    /// Truncate toward zero.
+    Truncate,
+}
+
 /// An exact decimal number preserving fractional scale (`coefficient * 10^exponent`).
 ///
 /// Representation invariants (per tag 44252 §3.1):
 /// - `exponent <= 0` (integral values always have `exponent == 0`).
 /// - `|coefficient| < 10^MAX_DIGITS` and `-MAX_EXPONENT <= exponent <= 0`.
-/// - Equality compares both `coefficient` and `exponent`: `1.10 != 1.1`.
+/// - Equality (`PartialEq`) compares both `coefficient` and `exponent`: `1.10 != 1.1`.
+/// - Use [`compare_quantity`](Self::compare_quantity) to compare numerical values
+///   independently of resolution (`1.10` equals `1.1`).
 /// - Zero does not retain sign: `-0.0` equals `0.0`.
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct Decimal {
@@ -146,6 +164,127 @@ impl Decimal {
             .ok_or_else(|| Error::new(ErrorCode::Exponent, "decimal exponent limit"))?;
         Self::from_parts(self.coefficient.clone(), new_exp)
     }
+
+    /// Compare two decimals by numerical quantity (ignoring resolution).
+    ///
+    /// For example, `5.0` and `5` compare `Ordering::Equal`.
+    pub fn compare_quantity(&self, other: &Self) -> Ordering {
+        compare_scaled_parts(
+            &self.coefficient,
+            self.exponent,
+            &other.coefficient,
+            other.exponent,
+        )
+    }
+
+    /// Exact addition preserving the finer decimal scale without rounding.
+    pub fn checked_add(&self, other: &Self) -> Result<Self> {
+        let target_exp = self.exponent.min(other.exponent);
+        let a = self.coefficient.mul_pow10((self.exponent - target_exp) as u32);
+        let b = other.coefficient.mul_pow10((other.exponent - target_exp) as u32);
+        Self::from_parts(&a + &b, target_exp)
+    }
+
+    /// Exact subtraction preserving the finer decimal scale without rounding.
+    pub fn checked_sub(&self, other: &Self) -> Result<Self> {
+        let target_exp = self.exponent.min(other.exponent);
+        let a = self.coefficient.mul_pow10((self.exponent - target_exp) as u32);
+        let b = other.coefficient.mul_pow10((other.exponent - target_exp) as u32);
+        Self::from_parts(&a - &b, target_exp)
+    }
+
+    /// Divide `self` by `divisor`, rounding to `scale` decimal places (`scale >= 0`).
+    ///
+    /// Used e.g. to compute the GUM standard uncertainty `u = U / k`.
+    pub fn divide(&self, divisor: &Self, scale: u32, rounding: RoundingMode) -> Result<Self> {
+        if divisor.is_zero() {
+            return Err(Error::new(ErrorCode::Number, "division by zero"));
+        }
+        let scale_i32 = i32::try_from(scale)
+            .map_err(|_| Error::new(ErrorCode::Exponent, "decimal exponent limit"))?;
+        if scale_i32 > MAX_EXPONENT {
+            return Err(Error::new(ErrorCode::Exponent, "decimal exponent limit"));
+        }
+        let shift = (self.exponent as i64) - (divisor.exponent as i64) + (scale_i32 as i64);
+        let (numerator, denominator) = if shift >= 0 {
+            (
+                self.coefficient.mul_pow10(shift as u32),
+                divisor.coefficient.clone(),
+            )
+        } else {
+            (
+                self.coefficient.clone(),
+                divisor.coefficient.mul_pow10((-shift) as u32),
+            )
+        };
+        let quotient = divide_rounded(&numerator, &denominator, rounding)?;
+        Self::from_parts(quotient, -scale_i32)
+    }
+}
+
+/// Exact quantity comparison of `(a_coeff * 10^a_exp)` vs `(b_coeff * 10^b_exp)`.
+pub(crate) fn compare_scaled_parts(
+    a_coeff: &BigInt,
+    a_exp: i32,
+    b_coeff: &BigInt,
+    b_exp: i32,
+) -> Ordering {
+    let a_sign = if a_coeff.is_zero() {
+        0i8
+    } else if a_coeff.is_negative() {
+        -1
+    } else {
+        1
+    };
+    let b_sign = if b_coeff.is_zero() {
+        0i8
+    } else if b_coeff.is_negative() {
+        -1
+    } else {
+        1
+    };
+    if a_sign != b_sign {
+        return a_sign.cmp(&b_sign);
+    }
+    if a_sign == 0 {
+        return Ordering::Equal;
+    }
+    if a_exp == b_exp {
+        return a_coeff.cmp(b_coeff);
+    }
+    if a_exp > b_exp {
+        let diff = (a_exp as i64 - b_exp as i64) as u32;
+        a_coeff.mul_pow10(diff).cmp(b_coeff)
+    } else {
+        let diff = (b_exp as i64 - a_exp as i64) as u32;
+        a_coeff.cmp(&b_coeff.mul_pow10(diff))
+    }
+}
+
+fn divide_rounded(numerator: &BigInt, denominator: &BigInt, mode: RoundingMode) -> Result<BigInt> {
+    let (mut q, r) = numerator
+        .div_rem(denominator)
+        .ok_or_else(|| Error::new(ErrorCode::Number, "division by zero"))?;
+    if r.is_zero() || mode == RoundingMode::Truncate {
+        return Ok(q);
+    }
+    let twice_r = &r.abs() + &r.abs();
+    let abs_d = denominator.abs();
+    let round_up = match twice_r.cmp(&abs_d) {
+        Ordering::Less => false,
+        Ordering::Greater => true,
+        Ordering::Equal => match mode {
+            RoundingMode::HalfUp => true,
+            RoundingMode::HalfEven => !q.is_even(),
+            RoundingMode::Truncate => false,
+        },
+    };
+    if round_up {
+        let neg = numerator.is_negative() != denominator.is_negative();
+        let step = BigInt::from_i64(if neg { -1 } else { 1 });
+        q = &q + &step;
+    }
+    Ok(q)
 }
 
 impl FromStr for Decimal {
@@ -254,7 +393,6 @@ pub fn parse_decimal_parts(
         _ => false,
     };
 
-    // Whole part
     let whole_start = pos;
     while pos < bytes.len() && bytes[pos].is_ascii_digit() {
         pos += 1;
@@ -267,7 +405,6 @@ pub fn parse_decimal_parts(
         return Err(Error::new(ErrorCode::Number, "leading zero in JSON number"));
     }
 
-    // Fractional part
     let frac: &[u8] = if pos < bytes.len() && bytes[pos] == b'.' {
         pos += 1;
         let frac_start = pos;
@@ -283,7 +420,6 @@ pub fn parse_decimal_parts(
         &[]
     };
 
-    // Exponent part
     let power: i32 = if pos < bytes.len() && (bytes[pos] == b'e' || bytes[pos] == b'E') {
         pos += 1;
         let exp_start = pos;
@@ -297,7 +433,7 @@ pub fn parse_decimal_parts(
         if pos == digits_start {
             return Err(Error::new(ErrorCode::Number, "invalid number"));
         }
-        let exp_str = std::str::from_utf8(&bytes[exp_start..pos])
+        let exp_str = core::str::from_utf8(&bytes[exp_start..pos])
             .map_err(|_| Error::new(ErrorCode::Number, "invalid number"))?;
         parse_small_i32(exp_str)?
     } else {

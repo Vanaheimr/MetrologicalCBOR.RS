@@ -43,6 +43,9 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Check no_std + alloc build
+        run: cargo check --no-default-features
+
       - name: Run unit, integration and doc tests
         run: cargo test --verbose
 
@@ -51,6 +54,7 @@ jobs:
         run: |
           cargo build --release --locked 2>/dev/null || cargo build --release
           ./target/release/mcbor-conformance --private-units
+          cargo run --release --example benchmark -- --quick
 
       - name: Fetch the pinned specification annex
         if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'

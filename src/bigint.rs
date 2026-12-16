@@ -1,8 +1,11 @@
 //! Exact arbitrary-precision signed integer (`BigInt`), zero external dependencies.
 
-use std::cmp::Ordering;
-use std::fmt;
-use std::ops::{Add, Mul, Neg, Sub};
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
+use core::ops::{Add, Mul, Neg, Sub};
 
 /// Arbitrary-precision signed integer stored in sign-magnitude form with
 /// little-endian base-2^32 limbs.
@@ -291,13 +294,48 @@ impl BigInt {
         }
         let mut out = String::with_capacity(chunks.len() * 9);
         if let Some(&top) = chunks.last() {
-            use std::fmt::Write;
+            use core::fmt::Write;
             let _ = write!(out, "{top}");
             for &chunk in chunks[..chunks.len() - 1].iter().rev() {
                 let _ = write!(out, "{chunk:09}");
             }
         }
         out
+    }
+
+    /// True when the integer is even (including 0).
+    pub fn is_even(&self) -> bool {
+        self.limbs.first().map_or(true, |&lo| (lo & 1) == 0)
+    }
+
+    /// Exact truncated division returning `(quotient, remainder)` where
+    /// `self == quotient * divisor + remainder`, `|remainder| < |divisor|`,
+    /// and `remainder` has the same sign as `self` (or is zero).
+    ///
+    /// Returns `None` if `divisor` is zero.
+    pub fn div_rem(&self, divisor: &Self) -> Option<(Self, Self)> {
+        if divisor.is_zero() {
+            return None;
+        }
+        if self.is_zero() {
+            return Some((Self::zero(), Self::zero()));
+        }
+        let (q_limbs, r_limbs) = div_rem_limbs(&self.limbs, &divisor.limbs);
+        let mut q = Self {
+            sign: if q_limbs.is_empty() {
+                0
+            } else {
+                self.sign * divisor.sign
+            },
+            limbs: q_limbs,
+        };
+        q.normalize();
+        let mut r = Self {
+            sign: if r_limbs.is_empty() { 0 } else { self.sign },
+            limbs: r_limbs,
+        };
+        r.normalize();
+        Some((q, r))
     }
 
     /// Compare `|self|` against `10^k` without computing `10^k`.
@@ -442,6 +480,63 @@ fn div_u32_in_place(limbs: &mut Vec<u32>, divisor: u32) -> u32 {
         limbs.pop();
     }
     rem as u32
+}
+
+fn shl1_in_place(limbs: &mut Vec<u32>, bit: u32) {
+    let mut carry = bit & 1;
+    for limb in limbs.iter_mut() {
+        let next_carry = *limb >> 31;
+        *limb = (*limb << 1) | carry;
+        carry = next_carry;
+    }
+    if carry != 0 {
+        limbs.push(carry);
+    }
+}
+
+fn set_bit(limbs: &mut Vec<u32>, bit_index: usize) {
+    let word = bit_index / 32;
+    let bit = bit_index % 32;
+    if limbs.len() <= word {
+        limbs.resize(word + 1, 0);
+    }
+    limbs[word] |= 1u32 << bit;
+}
+
+/// Exact unsigned limb division returning `(quotient, remainder)`.
+/// Requires `divisor` to be non-empty.
+fn div_rem_limbs(dividend: &[u32], divisor: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    match cmp_limbs(dividend, divisor) {
+        Ordering::Less => return (Vec::new(), dividend.to_vec()),
+        Ordering::Equal => return (vec![1], Vec::new()),
+        Ordering::Greater => {}
+    }
+    if divisor.len() == 1 {
+        let mut q = dividend.to_vec();
+        let r = div_u32_in_place(&mut q, divisor[0]);
+        let r_limbs = if r == 0 { Vec::new() } else { vec![r] };
+        return (q, r_limbs);
+    }
+
+    let n_bits = (dividend.len() - 1) * 32 + (32 - dividend.last().unwrap().leading_zeros() as usize);
+    let mut q: Vec<u32> = Vec::new();
+    let mut r: Vec<u32> = Vec::new();
+
+    for bit_idx in (0..n_bits).rev() {
+        let bit = (dividend[bit_idx / 32] >> (bit_idx % 32)) & 1;
+        shl1_in_place(&mut r, bit);
+        if cmp_limbs(&r, divisor) != Ordering::Less {
+            r = sub_limbs(&r, divisor);
+            set_bit(&mut q, bit_idx);
+        }
+    }
+    while q.last() == Some(&0) {
+        q.pop();
+    }
+    while r.last() == Some(&0) {
+        r.pop();
+    }
+    (q, r)
 }
 
 impl Ord for BigInt {

@@ -1,6 +1,6 @@
 //! Identifiers in sections 3 and 4 of the tag 44252 specification.
 
-use std::fmt;
+use core::fmt;
 
 /// The 50 standard units registered by the Metrological CBOR (tag 44252) specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

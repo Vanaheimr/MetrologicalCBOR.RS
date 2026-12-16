@@ -1,10 +1,16 @@
 //! Bounded, deterministic CBOR encoder and decoder (RFC 8949).
 
-use std::collections::HashSet;
+use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::bigint::BigInt;
 use crate::decimal::Decimal;
 use crate::errors::{Error, ErrorCode, Result};
+use crate::json::write_json_string;
 
 /// Inclusive resource bounds for CBOR and JSON decoding.
 ///
@@ -403,7 +409,7 @@ impl<'a> Reader<'a> {
                 if major == 2 {
                     Ok(CborValue::Bytes(raw.to_vec()))
                 } else {
-                    match std::str::from_utf8(raw) {
+                    match core::str::from_utf8(raw) {
                         Ok(s) => Ok(CborValue::Text(s.to_string())),
                         Err(e) => Err(Error::at(
                             ErrorCode::Utf8,
@@ -436,7 +442,7 @@ impl<'a> Reader<'a> {
                 }
                 let len = n as usize;
                 let mut entries = Vec::with_capacity(len.min(1024));
-                let mut seen: HashSet<&'a [u8]> = HashSet::with_capacity(len.min(1024));
+                let mut seen: BTreeSet<&'a [u8]> = BTreeSet::new();
                 let mut prev: Option<&'a [u8]> = None;
                 for _ in 0..len {
                     let key_start = self.pos;
@@ -512,7 +518,7 @@ pub fn decode_f16(bits: u16) -> f64 {
         if frac == 0 {
             f64::from_bits(sign << 63)
         } else {
-            let val = (frac as f64) * 2.0_f64.powi(-24);
+            let val = (frac as f64) * (1.0 / 16_777_216.0);
             if sign == 1 { -val } else { val }
         }
     } else if exp == 31 {
@@ -579,8 +585,19 @@ pub fn to_hex_upper(bytes: &[u8]) -> String {
     out
 }
 
+/// Encode bytes as lowercase hexadecimal.
+pub fn to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
 /// Decode a hexadecimal string (even length, ASCII hex digits).
-pub fn from_hex(s: &str) -> std::result::Result<Vec<u8>, String> {
+pub fn from_hex(s: &str) -> core::result::Result<Vec<u8>, String> {
     let bytes = s.as_bytes();
     if bytes.len() % 2 != 0 {
         return Err("odd hex length".to_string());
@@ -592,6 +609,80 @@ pub fn from_hex(s: &str) -> std::result::Result<Vec<u8>, String> {
         out.push((hi << 4) | lo);
     }
     Ok(out)
+}
+
+/// Render a CBOR data item in RFC 8949 Section 8 diagnostic notation.
+///
+/// Useful for debugging, logging, and optional stringification of non-text map
+/// keys or unknown tags during JSON conversion.
+pub fn diagnostic(value: &CborValue) -> String {
+    let mut out = String::new();
+    write_diagnostic(value, &mut out);
+    out
+}
+
+fn write_diagnostic(value: &CborValue, out: &mut String) {
+    match value {
+        CborValue::Int(n) => out.push_str(&n.to_string()),
+        CborValue::Bytes(b) => {
+            out.push_str("h'");
+            out.push_str(&to_hex_lower(b));
+            out.push('\'');
+        }
+        CborValue::Text(s) => write_json_string(s, out),
+        CborValue::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_diagnostic(item, out);
+            }
+            out.push(']');
+        }
+        CborValue::Map(entries) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_diagnostic(k, out);
+                out.push_str(": ");
+                write_diagnostic(v, out);
+            }
+            out.push('}');
+        }
+        CborValue::Tag(num, inner) => {
+            use core::fmt::Write;
+            let _ = write!(out, "{num}(");
+            write_diagnostic(inner, out);
+            out.push(')');
+        }
+        CborValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        CborValue::Null => out.push_str("null"),
+        CborValue::Undefined => out.push_str("undefined"),
+        CborValue::Simple(v) => {
+            use core::fmt::Write;
+            let _ = write!(out, "simple({v})");
+        }
+        CborValue::Float(v) => {
+            if v.is_nan() {
+                out.push_str("NaN");
+            } else if *v == f64::INFINITY {
+                out.push_str("Infinity");
+            } else if *v == f64::NEG_INFINITY {
+                out.push_str("-Infinity");
+            } else if v.to_bits() == (-0.0f64).to_bits() {
+                out.push_str("-0.0");
+            } else {
+                let s = v.to_string();
+                out.push_str(&s);
+                if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    out.push_str(".0");
+                }
+            }
+        }
+    }
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {

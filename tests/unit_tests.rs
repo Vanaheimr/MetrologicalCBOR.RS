@@ -393,3 +393,270 @@ fn json_to_cbor_and_to_json_edge_cases() {
     let after = decode(&from_hex("C11B0000003AFFF44180").unwrap()).unwrap();
     assert!(to_json(&after).is_err());
 }
+
+#[test]
+fn decimal_arithmetic_and_standard_uncertainty() {
+    use metrological_cbor::RoundingMode;
+    use std::cmp::Ordering;
+
+    let a = Decimal::parse("1218.35").unwrap();
+    let b = Decimal::parse("1200.00").unwrap();
+    assert_eq!(a.checked_sub(&b).unwrap(), Decimal::parse("18.35").unwrap());
+    assert_eq!(
+        Decimal::parse("1.1").unwrap().checked_add(&Decimal::parse("0.25").unwrap()).unwrap(),
+        Decimal::parse("1.35").unwrap()
+    );
+    assert_eq!(
+        Decimal::parse("5.00").unwrap().compare_quantity(&Decimal::from_int(5).unwrap()),
+        Ordering::Equal
+    );
+
+    // Rounding modes on 5 / 2 = 2.5 -> scale 0
+    let five = Decimal::from_int(5).unwrap();
+    let two = Decimal::from_int(2).unwrap();
+    assert_eq!(five.divide(&two, 0, RoundingMode::HalfEven).unwrap().to_string(), "2");
+    assert_eq!(five.divide(&two, 0, RoundingMode::HalfUp).unwrap().to_string(), "3");
+    assert_eq!(five.divide(&two, 0, RoundingMode::Truncate).unwrap().to_string(), "2");
+
+    // 7 / 2 = 3.5 -> HalfEven rounds to 4
+    let seven = Decimal::from_int(7).unwrap();
+    assert_eq!(seven.divide(&two, 0, RoundingMode::HalfEven).unwrap().to_string(), "4");
+
+    // Multi-limb BigInt division
+    let huge = BigInt::from_ascii_digits(false, b"100000000000000000000000000000000").unwrap();
+    let div = BigInt::from_ascii_digits(false, b"30000000000000000000").unwrap();
+    let (q, r) = huge.div_rem(&div).unwrap();
+    assert_eq!(&(&q * &div) + &r, huge);
+
+    // GUM standard uncertainty u = U / k
+    let v = Measurement::parse("(230.00 ±0.12) V, k=2").unwrap();
+    assert!(v.uncertainty().unwrap().is_map_form());
+    assert_eq!(
+        v.standard_uncertainty(3, RoundingMode::HalfEven).unwrap().unwrap().to_string(),
+        "0.060"
+    );
+    let bare = Measurement::parse("(5.0 ±0.2) A").unwrap();
+    assert!(!bare.uncertainty().unwrap().is_map_form());
+    assert_eq!(
+        bare.standard_uncertainty(2, RoundingMode::HalfEven).unwrap().unwrap().to_string(),
+        "0.20"
+    );
+}
+
+#[test]
+fn quantity_comparison_and_compound_unit_equivalence() {
+    use std::cmp::Ordering;
+
+    let ma = Measurement::parse("5.0 mA").unwrap();
+    let a = Measurement::parse("0.005 A").unwrap();
+    assert_ne!(ma, a);
+    assert!(ma.same_quantity(&a));
+    assert_eq!(ma.compare_quantity(&a).unwrap(), Ordering::Equal);
+    assert_eq!(ma.total_exponent(), -4);
+    assert_eq!(a.total_exponent(), -3);
+
+    // Commutative compound unit comparison
+    let acc1 = Measurement::parse("9.81 m·s^-2").unwrap();
+    let acc2 = Measurement::parse("9.81 s^-2·m").unwrap();
+    assert_ne!(acc1, acc2);
+    assert!(acc1.same_quantity(&acc2));
+
+    // Different units cannot be compared
+    let wh = Measurement::parse("1 Wh").unwrap();
+    let j = Measurement::parse("3600 J").unwrap();
+    assert_eq!(wh.compare_quantity(&j).unwrap_err().code, ErrorCode::Unit);
+
+    // Affine Celsius cannot be compared across different prefixes
+    let c0 = Measurement::parse("20 °C").unwrap();
+    let c1 = Measurement::parse("20000 m°C").unwrap();
+    assert!(c1.is_prefixed_affine());
+    assert_eq!(c0.compare_quantity(&c1).unwrap_err().code, ErrorCode::Prefix);
+    assert!(c0.same_quantity(&Measurement::parse("20.0 °C").unwrap()));
+}
+
+#[test]
+fn ascii_formatting_and_diagnostic_notation() {
+    use metrological_cbor::diagnostic;
+
+    let m = Measurement::parse("(230.00 ±0.12) V, k=2, p=0.95, dist=normal, ν=45").unwrap();
+    assert_eq!(
+        m.to_ascii(),
+        "(230.00 +/-0.12) V, k=2, p=0.95, dist=normal, nu=45"
+    );
+    assert_eq!(Measurement::parse(&m.to_ascii()).unwrap(), m);
+
+    let comp = Measurement::parse("9.81 m·s^-2").unwrap();
+    assert_eq!(comp.to_ascii(), "9.81 m*s^-2");
+
+    let scaled = Measurement::parse("5×10^3 m²").unwrap();
+    assert_eq!(scaled.to_ascii(), "5x10^3 m²");
+    assert_eq!(Measurement::parse(&scaled.to_ascii()).unwrap(), scaled);
+
+    // Dimensionless unit with prefix uses explicit scale (never "k1")
+    let dim = Measurement::new(Decimal::from_int(5).unwrap(), Unit::One, Prefix::Kilo, None).unwrap();
+    assert_eq!(dim.to_text(), "5×10^3 1");
+    assert_eq!(dim.to_ascii(), "5x10^3 1");
+    assert_eq!(Measurement::parse(&dim.to_text()).unwrap(), dim);
+
+    // Diagnostic notation matches RFC 8949 §8 and spec §5
+    let raw = decode(&from_hex("D9ACDC83C4822018320422").unwrap()).unwrap();
+    assert_eq!(diagnostic(&raw), "44252([4([-1, 50]), 4, -3])");
+    let blob = decode(&from_hex("A164626C6F6244DEADBEEF").unwrap()).unwrap();
+    assert_eq!(diagnostic(&blob), "{\"blob\": h'deadbeef'}");
+    assert_eq!(diagnostic(&CborValue::Float(1.0)), "1.0");
+    assert_eq!(diagnostic(&CborValue::Float(-0.0)), "-0.0");
+    assert_eq!(diagnostic(&CborValue::Float(f64::NAN)), "NaN");
+    assert_eq!(diagnostic(&CborValue::Undefined), "undefined");
+    assert_eq!(diagnostic(&CborValue::Simple(16)), "simple(16)");
+}
+
+#[test]
+fn json_pointers_predicates_and_to_json_options() {
+    use metrological_cbor::{
+        base64url_decode, base64url_encode, from_json_with_policy, parse_json_pointer,
+        to_json_pointer, to_json_with_options, BytesEncoding, FloatMode, FormatOptions,
+        JsonPathSegment, MapKeyMode, ReadingPolicy, ToJsonOptions, UnknownTagMode,
+    };
+
+    // RFC 6901 pointer encoding/decoding
+    let path = vec![
+        JsonPathSegment::Key("a/b".to_string()),
+        JsonPathSegment::Index(0),
+        JsonPathSegment::Key("m~n".to_string()),
+    ];
+    let ptr = to_json_pointer(&path);
+    assert_eq!(ptr, "/a~1b/0/m~0n");
+    assert_eq!(parse_json_pointer(&ptr).unwrap(), vec!["a/b", "0", "m~n"]);
+    assert!(parse_json_pointer("no-leading-slash").is_err());
+    assert!(parse_json_pointer("/bad~2escape").is_err());
+
+    // Selective conversion via JSON Pointers: "/label" stays text, "/energy" becomes tag 44252
+    let src = r#"{"label":"5 A","energy":"1.10 kWh","readings":["10 A","20 A"]}"#;
+    let cbor = from_json_with_policy(
+        src,
+        ReadingPolicy::Pointers(&["/energy", "/readings/1"]),
+        &DecodeLimits::DEFAULT,
+        UnitRegistry::standard(),
+    )
+    .unwrap();
+    let doc = Document::from_cbor(&cbor).unwrap();
+    if let DocumentValue::Map(entries) = &doc.data {
+        let get = |k: &str| {
+            entries
+                .iter()
+                .find(|(ek, _)| ek == &DocumentKey::Text(k.to_string()))
+                .map(|(_, v)| v)
+                .unwrap()
+        };
+        assert_eq!(get("label"), &DocumentValue::Text("5 A".to_string()));
+        assert!(matches!(get("energy"), DocumentValue::Measurement(_)));
+        if let DocumentValue::Array(arr) = get("readings") {
+            assert_eq!(arr[0], DocumentValue::Text("10 A".to_string()));
+            assert!(matches!(arr[1], DocumentValue::Measurement(_)));
+        } else {
+            panic!("expected array");
+        }
+    }
+
+    // Invalid reading at an explicitly named pointer MUST fail
+    let bad = r#"{"energy":"not a reading"}"#;
+    assert!(from_json_with_policy(
+        bad,
+        ReadingPolicy::Pointers(&["/energy"]),
+        &DecodeLimits::DEFAULT,
+        UnitRegistry::standard(),
+    )
+    .is_err());
+
+    // Predicate policy
+    let cbor_pred = from_json_with_policy(
+        src,
+        ReadingPolicy::Predicate(&|_val, ptr| ptr.starts_with("/readings/")),
+        &DecodeLimits::DEFAULT,
+        UnitRegistry::standard(),
+    )
+    .unwrap();
+    let doc_pred = Document::from_cbor(&cbor_pred).unwrap();
+    if let DocumentValue::Map(entries) = &doc_pred.data {
+        let readings = entries
+            .iter()
+            .find(|(k, _)| k == &DocumentKey::Text("readings".to_string()))
+            .unwrap();
+        if let DocumentValue::Array(arr) = &readings.1 {
+            assert!(matches!(arr[0], DocumentValue::Measurement(_)));
+            assert!(matches!(arr[1], DocumentValue::Measurement(_)));
+        }
+    }
+
+    // Configurable ToJsonOptions
+    let blob = CborValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(
+        to_json_with_options(
+            &blob,
+            &ToJsonOptions { bytes: BytesEncoding::Hex, ..Default::default() },
+            UnitRegistry::standard(),
+        )
+        .unwrap(),
+        "\"deadbeef\""
+    );
+    assert_eq!(
+        to_json_with_options(
+            &blob,
+            &ToJsonOptions { bytes: BytesEncoding::Base64, ..Default::default() },
+            UnitRegistry::standard(),
+        )
+        .unwrap(),
+        "\"3q2+7w==\""
+    );
+    assert!(to_json_with_options(
+        &blob,
+        &ToJsonOptions { bytes: BytesEncoding::Error, ..Default::default() },
+        UnitRegistry::standard(),
+    )
+    .is_err());
+
+    // Stringify integer map keys & unknown tag diagnostic notation
+    let cose_like = CborValue::Map(vec![(
+        CborValue::Int(BigInt::from_i64(1)),
+        CborValue::Tag(999, Box::new(CborValue::Int(BigInt::from_i64(42)))),
+    )]);
+    assert_eq!(
+        to_json_with_options(
+            &cose_like,
+            &ToJsonOptions {
+                map_keys: MapKeyMode::Stringify,
+                unknown_tags: UnknownTagMode::Diagnostic,
+                ..Default::default()
+            },
+            UnitRegistry::standard(),
+        )
+        .unwrap(),
+        "{\"1\":\"999(42)\"}"
+    );
+
+    // Reject floats via FloatMode::Error, format readings as ASCII via FormatOptions
+    assert!(to_json_with_options(
+        &CborValue::Float(1.5),
+        &ToJsonOptions { floats: FloatMode::Error, ..Default::default() },
+        UnitRegistry::standard(),
+    )
+    .is_err());
+    let reading_tag = Measurement::parse("(5 ±0.5) A").unwrap().to_tag();
+    assert_eq!(
+        to_json_with_options(
+            &reading_tag,
+            &ToJsonOptions {
+                text: FormatOptions { ascii: true },
+                ..Default::default()
+            },
+            UnitRegistry::standard(),
+        )
+        .unwrap(),
+        "\"(5 +/-0.5) A\""
+    );
+
+    // Base64URL roundtrip
+    let encoded = base64url_encode(b"Hello world!");
+    assert_eq!(base64url_decode(&encoded).unwrap(), b"Hello world!");
+    assert!(base64url_decode("abcde").is_err());
+}

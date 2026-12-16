@@ -1,10 +1,17 @@
 //! Typed document conversion for nested metering records.
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+
 use crate::bigint::BigInt;
 use crate::cbor::{decode_with_options, encode, CborValue, DecodeLimits};
 use crate::decimal::{Decimal, MAX_DIGITS, MAX_EXPONENT};
 use crate::errors::{Error, ErrorCode, Result};
-use crate::json::{from_json_value, to_json_with_registry, ReadingMode};
+use crate::json::{
+    from_json_value_with_policy, to_json_with_options, ReadingMode, ReadingPolicy, ToJsonOptions,
+};
 use crate::model::{extract_wire_decimal_parts, Measurement, METROLOGICAL_TAG};
 use crate::registry::UnitRegistry;
 
@@ -42,7 +49,7 @@ impl Document {
     pub fn new(data: DocumentValue) -> Self {
         Self {
             data,
-            registry: UnitRegistry::standard().clone(),
+            registry: UnitRegistry::new(),
         }
     }
 
@@ -55,7 +62,8 @@ impl Document {
     }
 
     pub fn from_json(text: &str, mode: ReadingMode) -> Result<Self> {
-        Self::from_json_with_options(text, mode, &DecodeLimits::DEFAULT, UnitRegistry::standard())
+        let reg = UnitRegistry::new();
+        Self::from_json_with_policy(text, mode.into(), &DecodeLimits::DEFAULT, &reg)
     }
 
     pub fn from_json_with_options(
@@ -64,7 +72,16 @@ impl Document {
         limits: &DecodeLimits,
         registry: &UnitRegistry,
     ) -> Result<Self> {
-        let raw = from_json_value(text, mode, limits, registry)?;
+        Self::from_json_with_policy(text, mode.into(), limits, registry)
+    }
+
+    pub fn from_json_with_policy(
+        text: &str,
+        policy: ReadingPolicy<'_>,
+        limits: &DecodeLimits,
+        registry: &UnitRegistry,
+    ) -> Result<Self> {
+        let raw = from_json_value_with_policy(text, policy, limits, registry)?;
         let data = read_doc_value(&raw, registry)?;
         Ok(Self {
             data,
@@ -73,7 +90,8 @@ impl Document {
     }
 
     pub fn from_cbor(data: &[u8]) -> Result<Self> {
-        Self::from_cbor_with_options(data, &DecodeLimits::DEFAULT, true, UnitRegistry::standard())
+        let reg = UnitRegistry::new();
+        Self::from_cbor_with_options(data, &DecodeLimits::DEFAULT, true, &reg)
     }
 
     pub fn from_cbor_with_options(
@@ -96,8 +114,12 @@ impl Document {
     }
 
     pub fn to_json(&self) -> Result<String> {
+        self.to_json_with_options(&ToJsonOptions::default())
+    }
+
+    pub fn to_json_with_options(&self, options: &ToJsonOptions) -> Result<String> {
         let raw = write_doc_value(&self.data, &self.registry)?;
-        to_json_with_registry(&raw, &self.registry)
+        to_json_with_options(&raw, options, &self.registry)
     }
 }
 
@@ -128,15 +150,17 @@ fn read_doc_value(item: &CborValue, registry: &UnitRegistry) -> Result<DocumentV
             }
             Ok(DocumentValue::Map(out))
         }
-        CborValue::Tag(METROLOGICAL_TAG, _) => {
-            Ok(DocumentValue::Measurement(Measurement::from_tag_with_registry(item, registry)?))
-        }
+        CborValue::Tag(METROLOGICAL_TAG, _) => Ok(DocumentValue::Measurement(
+            Measurement::from_tag_with_registry(item, registry)?,
+        )),
         CborValue::Tag(4, inner) => {
             let (coeff, exp) = extract_wire_decimal_parts(item, true)?;
             if (-MAX_EXPONENT..0).contains(&exp)
-                && coeff.cmp_abs_pow10(MAX_DIGITS as u32) == std::cmp::Ordering::Less
+                && coeff.cmp_abs_pow10(MAX_DIGITS as u32) == Ordering::Less
             {
-                Ok(DocumentValue::Decimal(Decimal::from_wire_fraction(coeff, exp)?))
+                Ok(DocumentValue::Decimal(Decimal::from_wire_fraction(
+                    coeff, exp,
+                )?))
             } else {
                 Ok(DocumentValue::Tag(4, inner.clone()))
             }

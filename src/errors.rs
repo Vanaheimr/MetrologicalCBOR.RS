@@ -1,6 +1,7 @@
 //! Stable failure categories shared by the wire, text, JSON and model APIs.
 
-use std::fmt;
+use alloc::string::String;
+use core::fmt;
 
 /// Stable error categories matching the Python and TypeScript implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,6 +105,7 @@ impl fmt::Display for Error {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for Error {}
 
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;

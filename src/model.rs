@@ -1,22 +1,27 @@
 //! Immutable tag 44252 model: Measurement, Uncertainty, UnitFactor and canonical wire validation.
 
-use std::collections::BTreeMap;
-use std::fmt;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
+use core::fmt;
 
 use crate::bigint::BigInt;
 use crate::cbor::{decode_with_options, encode, CborValue, DecodeLimits};
-use crate::decimal::{Decimal, MAX_DOCUMENT_EXPONENT};
+use crate::decimal::{compare_scaled_parts, Decimal, RoundingMode, MAX_DOCUMENT_EXPONENT};
 use crate::errors::{Error, ErrorCode, Result};
 use crate::json::{from_json_value, to_json_string, ReadingMode};
 use crate::registry::{NamedUnit, UnitRegistry};
-use crate::text::{parse_tag, render_tag};
+use crate::text::{parse_tag, render_measurement, render_measurement_with_options, FormatOptions};
 use crate::units::{Distribution, Prefix};
 
 /// IANA-registered CBOR tag number for a Metrological CBOR value (`0xACDC`).
 pub const METROLOGICAL_TAG: u64 = 44252;
 
 /// Exponent of a factor in a compound unit expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum UnitExponent {
     Int(i64),
     Rational(i64, u64),
@@ -114,17 +119,39 @@ impl UnitExpr {
         Ok(Self::Product(factors))
     }
 
-    pub(crate) fn to_cbor(&self) -> CborValue {
+    /// True if this unit (or any factor of a compound unit) is an affine scale (`°C`).
+    pub fn is_affine(&self) -> bool {
         match self {
-            Self::Named(u) => CborValue::Int(BigInt::from_u64(u.id() as u64)),
-            Self::Product(factors) => CborValue::Array(factors.iter().map(|f| f.to_cbor()).collect()),
+            Self::Named(u) => u.is_affine(),
+            Self::Product(factors) => factors.iter().any(|f| f.unit.is_affine()),
         }
     }
 
-    pub(crate) fn contains_celsius(&self) -> bool {
+    /// True if two unit expressions denote the same unit regardless of factor order.
+    ///
+    /// For example, `m·s^-2` and `s^-2·m` denote the same unit quantity, whereas
+    /// `Wh` and `J` do not (the registry carries no conversion factors).
+    pub fn same_unit_quantity(&self, other: &Self) -> bool {
+        let mut a = self.normalized_factors();
+        let mut b = other.normalized_factors();
+        a.sort();
+        b.sort();
+        a == b
+    }
+
+    fn normalized_factors(&self) -> Vec<(u16, UnitExponent)> {
         match self {
-            Self::Named(u) => u.is_celsius(),
-            Self::Product(factors) => factors.iter().any(|f| f.unit.is_celsius()),
+            Self::Named(u) => vec![(u.id(), UnitExponent::Int(1))],
+            Self::Product(factors) => factors.iter().map(|f| (f.unit.id(), f.exponent)).collect(),
+        }
+    }
+
+    pub(crate) fn to_cbor(&self) -> CborValue {
+        match self {
+            Self::Named(u) => CborValue::Int(BigInt::from_u64(u.id() as u64)),
+            Self::Product(factors) => {
+                CborValue::Array(factors.iter().map(|f| f.to_cbor()).collect())
+            }
         }
     }
 
@@ -250,6 +277,13 @@ impl Uncertainty {
         self.coverage_factor.as_ref()
     }
 
+    /// Effective coverage factor: the stated `k`, or `1` when omitted.
+    pub fn effective_coverage_factor(&self) -> Decimal {
+        self.coverage_factor
+            .clone()
+            .unwrap_or_else(|| Decimal::from_int(1).expect("1 is always valid"))
+    }
+
     pub fn coverage_probability(&self) -> Option<&Decimal> {
         self.coverage_probability.as_ref()
     }
@@ -260,6 +294,22 @@ impl Uncertainty {
 
     pub fn degrees_of_freedom(&self) -> Option<&Decimal> {
         self.degrees_of_freedom.as_ref()
+    }
+
+    /// True if this uncertainty states fields beyond the bare magnitude and
+    /// therefore encodes as a CBOR map on the wire.
+    pub fn is_map_form(&self) -> bool {
+        self.coverage_factor.is_some()
+            || self.coverage_probability.is_some()
+            || self.distribution.is_some()
+            || self.degrees_of_freedom.is_some()
+    }
+
+    /// Compute the GUM standard uncertainty `u = magnitude / k` rounded to
+    /// `scale` decimal places using `rounding`.
+    pub fn standard_uncertainty(&self, scale: u32, rounding: RoundingMode) -> Result<Decimal> {
+        let k = self.effective_coverage_factor();
+        self.magnitude.divide(&k, scale, rounding)
     }
 
     pub fn with_coverage_factor(mut self, k: Decimal) -> Result<Self> {
@@ -409,8 +459,10 @@ impl Uncertainty {
 
 /// An exact metrological reading (CBOR tag 44252).
 ///
-/// Equality compares representation, including decimal scale, unit expression,
-/// prefix and uncertainty statements.
+/// Equality (`PartialEq`) compares representation, including decimal scale,
+/// unit expression, prefix and uncertainty statements. Use [`compare_quantity`](Self::compare_quantity)
+/// or [`same_quantity`](Self::same_quantity) to compare denoted physical quantities
+/// across prefixes and resolutions.
 #[derive(Debug, Clone)]
 pub struct Measurement {
     value: Decimal,
@@ -438,13 +490,7 @@ impl Measurement {
         prefix: Prefix,
         uncertainty: Option<Uncertainty>,
     ) -> Result<Self> {
-        Self::with_registry(
-            value,
-            unit,
-            prefix,
-            uncertainty,
-            UnitRegistry::standard().clone(),
-        )
+        Self::with_registry(value, unit, prefix, uncertainty, UnitRegistry::new())
     }
 
     pub fn with_registry(
@@ -485,6 +531,65 @@ impl Measurement {
         &self.registry
     }
 
+    /// True if the unit is an affine scale (`°C`).
+    pub fn is_affine(&self) -> bool {
+        self.unit.is_affine()
+    }
+
+    /// True if the unit is affine and carries a non-zero SI prefix (temperature difference).
+    pub fn is_prefixed_affine(&self) -> bool {
+        self.is_affine() && self.prefix != Prefix::None
+    }
+
+    /// Total decimal exponent (`value.exponent() + prefix.exponent()`), as recommended
+    /// by specification §6 for overflow-free quantity comparison.
+    pub fn total_exponent(&self) -> i32 {
+        self.value.exponent() + (self.prefix.exponent() as i32)
+    }
+
+    /// Compare the physical quantity denoted by two readings (spec §6).
+    ///
+    /// Aligns mantissa and total exponent in exact integer arithmetic, so `5.0 mA`
+    /// and `0.005 A` compare `Ordering::Equal` even though their representations differ.
+    /// Rejects incompatible units or affine units with differing prefixes.
+    pub fn compare_quantity(&self, other: &Self) -> Result<Ordering> {
+        if !self.unit.same_unit_quantity(&other.unit) {
+            return Err(Error::new(
+                ErrorCode::Unit,
+                "readings in different units cannot be compared",
+            ));
+        }
+        if self.is_affine() && self.prefix != other.prefix {
+            return Err(Error::new(
+                ErrorCode::Prefix,
+                "affine readings with different prefixes cannot be compared by scaling alone",
+            ));
+        }
+        Ok(compare_scaled_parts(
+            self.value.coefficient(),
+            self.total_exponent(),
+            other.value.coefficient(),
+            other.total_exponent(),
+        ))
+    }
+
+    /// True if two readings denote the exact same physical quantity in the same unit.
+    pub fn same_quantity(&self, other: &Self) -> bool {
+        self.compare_quantity(other) == Ok(Ordering::Equal)
+    }
+
+    /// Compute the standard uncertainty `u = magnitude / k` if an uncertainty was stated.
+    pub fn standard_uncertainty(
+        &self,
+        scale: u32,
+        rounding: RoundingMode,
+    ) -> Result<Option<Decimal>> {
+        match &self.uncertainty {
+            Some(u) => Ok(Some(u.standard_uncertainty(scale, rounding)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn to_tag(&self) -> CborValue {
         let mut fields = Vec::with_capacity(4);
         fields.push(CborValue::from_decimal(&self.value));
@@ -499,7 +604,8 @@ impl Measurement {
     }
 
     pub fn from_tag(item: &CborValue) -> Result<Self> {
-        Self::from_tag_with_registry(item, UnitRegistry::standard())
+        let reg = UnitRegistry::new();
+        Self::from_tag_with_registry(item, &reg)
     }
 
     pub fn from_tag_with_registry(item: &CborValue, registry: &UnitRegistry) -> Result<Self> {
@@ -550,7 +656,8 @@ impl Measurement {
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        Self::parse_with_registry(text, UnitRegistry::standard())
+        let reg = UnitRegistry::new();
+        Self::parse_with_registry(text, &reg)
     }
 
     pub fn parse_with_registry(text: &str, registry: &UnitRegistry) -> Result<Self> {
@@ -558,8 +665,14 @@ impl Measurement {
         Self::from_tag_with_registry(&tag, registry)
     }
 
+    /// Render in canonical Unicode metrological text form.
     pub fn to_text(&self) -> String {
-        render_tag(&self.to_tag(), &self.registry).expect("validated Measurement always renders")
+        render_measurement(self)
+    }
+
+    /// Render using ASCII operators (`+/-`, `*`, `x10^`, `nu=`) matching `MetrologicalCBOR.TS`.
+    pub fn to_ascii(&self) -> String {
+        render_measurement_with_options(self, FormatOptions { ascii: true })
     }
 
     pub fn to_cbor(&self) -> Result<Vec<u8>> {
@@ -567,7 +680,8 @@ impl Measurement {
     }
 
     pub fn from_cbor(data: &[u8]) -> Result<Self> {
-        Self::from_cbor_with_options(data, &DecodeLimits::DEFAULT, true, UnitRegistry::standard())
+        let reg = UnitRegistry::new();
+        Self::from_cbor_with_options(data, &DecodeLimits::DEFAULT, true, &reg)
     }
 
     pub fn from_cbor_with_options(
@@ -587,7 +701,8 @@ impl Measurement {
 
     /// Parse a measurement from a quoted JSON string literal.
     pub fn from_json(text: &str) -> Result<Self> {
-        Self::from_json_with_options(text, &DecodeLimits::DEFAULT, UnitRegistry::standard())
+        let reg = UnitRegistry::new();
+        Self::from_json_with_options(text, &DecodeLimits::DEFAULT, &reg)
     }
 
     pub fn from_json_with_options(
@@ -608,7 +723,7 @@ impl Measurement {
         if prefix == self.prefix {
             return Ok(self.clone());
         }
-        if self.unit.contains_celsius() {
+        if self.is_affine() {
             return Err(Error::new(ErrorCode::Unit, "ambiguous Celsius conversion"));
         }
         let shift = (self.prefix.exponent() as i32) - (prefix.exponent() as i32);

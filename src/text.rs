@@ -1,6 +1,9 @@
-//! Metrological text format parser and canonical renderer (metrological-text.md §2).
+//! Metrological text format parser and canonical/ASCII renderer (metrological-text.md §2).
 
-use std::collections::HashSet;
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use crate::cbor::CborValue;
 use crate::decimal::{parse_small_i32, Decimal};
@@ -8,6 +11,16 @@ use crate::errors::{Error, ErrorCode, Result};
 use crate::model::{Measurement, Uncertainty, UnitExponent, UnitExpr, UnitFactor};
 use crate::registry::UnitRegistry;
 use crate::units::{Distribution, Prefix, Unit};
+
+/// Options controlling metrological text rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FormatOptions {
+    /// Emit ASCII operators (`+/-`, `*`, `x10^`, `nu=`) instead of Unicode (`±`, `·`, `×10^`, `ν=`).
+    ///
+    /// Matches `MetrologicalCBOR.TS`'s `formatAscii` capability. Unit symbols themselves
+    /// remain the registered symbols (the output parses back to identical canonical CBOR).
+    pub ascii: bool,
+}
 
 /// Parse metrological text into a canonical tag 44252 `CborValue`.
 pub fn parse_tag(text: &str, registry: &UnitRegistry) -> Result<CborValue> {
@@ -17,20 +30,38 @@ pub fn parse_tag(text: &str, registry: &UnitRegistry) -> Result<CborValue> {
 
 /// Render a tag 44252 `CborValue` into its canonical metrological text form.
 pub fn render_tag(item: &CborValue, registry: &UnitRegistry) -> Result<String> {
+    render_tag_with_options(item, registry, FormatOptions::default())
+}
+
+/// Render a tag 44252 `CborValue` with explicit formatting options (canonical or ASCII).
+pub fn render_tag_with_options(
+    item: &CborValue,
+    registry: &UnitRegistry,
+    options: FormatOptions,
+) -> Result<String> {
     let m = Measurement::from_tag_with_registry(item, registry)?;
-    Ok(render_measurement(&m))
+    Ok(render_measurement_with_options(&m, options))
 }
 
 /// Render a validated `Measurement` into canonical metrological text.
 pub fn render_measurement(m: &Measurement) -> String {
+    render_measurement_with_options(m, FormatOptions::default())
+}
+
+/// Render a validated `Measurement` with explicit formatting options (canonical or ASCII).
+pub fn render_measurement_with_options(m: &Measurement, options: FormatOptions) -> String {
     let value_text = m.value().to_string();
     let mut head = String::new();
     let mut tail = String::new();
 
+    let pm = if options.ascii { "+/-" } else { "±" };
+    let nu = if options.ascii { "nu" } else { "ν" };
+
     if let Some(unc) = m.uncertainty() {
         head.push('(');
         head.push_str(&value_text);
-        head.push_str(" ±");
+        head.push(' ');
+        head.push_str(pm);
         head.push_str(&unc.magnitude().to_string());
         head.push(')');
 
@@ -49,14 +80,16 @@ pub fn render_measurement(m: &Measurement) -> String {
             tail.push_str(dist.name());
         }
         if let Some(dof) = unc.degrees_of_freedom() {
-            tail.push_str(", ν=");
+            tail.push_str(", ");
+            tail.push_str(nu);
+            tail.push('=');
             tail.push_str(&dof.to_string());
         }
     } else {
         head.push_str(&value_text);
     }
 
-    let unit_str = format_unit_part(m.unit(), m.prefix(), m.registry());
+    let unit_str = format_unit_part(m.unit(), m.prefix(), m.registry(), options.ascii);
     let mut out = String::with_capacity(head.len() + unit_str.len() + tail.len());
     out.push_str(&head);
     out.push_str(&unit_str);
@@ -64,7 +97,12 @@ pub fn render_measurement(m: &Measurement) -> String {
     out
 }
 
-fn format_unit_part(unit: &UnitExpr, prefix: Prefix, registry: &UnitRegistry) -> String {
+fn format_unit_part(
+    unit: &UnitExpr,
+    prefix: Prefix,
+    registry: &UnitRegistry,
+    ascii: bool,
+) -> String {
     let mut tokens: Vec<String> = Vec::new();
     let (first_id, first_is_power_one) = match unit {
         UnitExpr::Named(u) => {
@@ -100,17 +138,20 @@ fn format_unit_part(unit: &UnitExpr, prefix: Prefix, registry: &UnitRegistry) ->
             .expect("validated unit")
             .symbol();
         let candidate = format!("{}{}", prefix.symbol(), first_sym);
-        let foldable = first_is_power_one
+        let foldable = first_id != Unit::One.id()
+            && first_is_power_one
             && !Unit::is_powered_symbol(first_id)
             && split_symbol(&candidate, registry).ok() == Some((first_id, prefix));
         if foldable {
             tokens[0] = candidate;
         } else {
-            scale = format!("×10^{}", prefix.exponent());
+            let mul = if ascii { "x" } else { "×" };
+            scale = format!("{mul}10^{}", prefix.exponent());
         }
     }
 
-    format!("{} {}", scale, tokens.join("·"))
+    let sep = if ascii { "*" } else { "·" };
+    format!("{} {}", scale, tokens.join(sep))
 }
 
 /// Split a unit token (without `^exponent`) into `(unit_id, prefix)`.
@@ -153,7 +194,6 @@ fn translate_superscript_char(ch: char) -> Option<char> {
 fn normalize_input(text: &str) -> String {
     let trimmed = text.trim();
     let replaced = trimmed.replace('μ', "µ").replace('Ω', "Ω");
-    // Replace superscript exponents directly following "10" (e.g. "×10⁻²" -> "×10^-2").
     let mut out = String::with_capacity(replaced.len() + 4);
     let chars: Vec<char> = replaced.chars().collect();
     let mut i = 0;
@@ -251,7 +291,7 @@ fn parse_measurement(text: &str, registry: &UnitRegistry) -> Result<Measurement>
         let mut p: Option<Decimal> = None;
         let mut dist: Option<Distribution> = None;
         let mut dof: Option<Decimal> = None;
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
 
         for entry in statements {
             let (raw_key, arg) = entry
@@ -281,10 +321,9 @@ fn parse_measurement(text: &str, registry: &UnitRegistry) -> Result<Measurement>
                     p = Some(Decimal::parse(arg)?);
                 }
                 "dist" => {
-                    dist = Some(
-                        Distribution::from_name(arg)
-                            .ok_or_else(|| Error::new(ErrorCode::Uncertainty, "unknown distribution"))?,
-                    );
+                    dist = Some(Distribution::from_name(arg).ok_or_else(|| {
+                        Error::new(ErrorCode::Uncertainty, "unknown distribution")
+                    })?);
                 }
                 "ν" => {
                     dof = Some(Decimal::parse(arg)?);
@@ -333,7 +372,6 @@ fn parse_main(main: &str) -> Result<(&str, Option<&str>, Option<&str>, &str)> {
         rest = after_v;
     }
 
-    // Optional explicit scale: [×*x]10^-?[0-9]+
     let explicit_scale = if let Some(after_mul) = rest
         .strip_prefix('×')
         .or_else(|| rest.strip_prefix('*'))
@@ -361,7 +399,6 @@ fn parse_main(main: &str) -> Result<(&str, Option<&str>, Option<&str>, &str)> {
         None
     };
 
-    // Mandatory whitespace separator between value/scale and unit expression.
     let trimmed = rest.trim_start();
     if trimmed.len() == rest.len() || trimmed.is_empty() {
         return Err(Error::new(ErrorCode::Text, "invalid reading syntax"));
@@ -370,7 +407,6 @@ fn parse_main(main: &str) -> Result<(&str, Option<&str>, Option<&str>, &str)> {
     Ok((value_str, unc_str, explicit_scale, trimmed))
 }
 
-/// Consume a maximal `[+-]?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?` prefix.
 fn take_number_prefix(s: &str) -> Result<(&str, &str)> {
     let bytes = s.as_bytes();
     let mut pos = 0;
@@ -391,7 +427,6 @@ fn take_number_prefix(s: &str) -> Result<(&str, &str)> {
             pos += 1;
         }
         if pos == frac_start {
-            // Trailing dot with no digits is invalid (e.g. "5. A").
             return Err(Error::new(ErrorCode::Text, "invalid reading syntax"));
         }
     }
