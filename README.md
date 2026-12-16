@@ -1,7 +1,7 @@
 # MetrologicalCBOR.RS
 
-[![CI](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/ci.yml)
-[![Nightly](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/nightly.yml/badge.svg?branch=main)](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/nightly.yml)
+[![CI](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/ci.yml)
+[![Nightly](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/nightly.yml/badge.svg?branch=master)](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/nightly.yml)
 [![Rust 1.75+](https://img.shields.io/badge/Rust-1.75%2B-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
@@ -127,7 +127,7 @@ cargo run --release --example benchmark
 
 ## Continuous integration
 
-CI runs on pushes to `main`, pull requests and manual dispatch across Linux (MSRV 1.75 and stable), Windows and macOS, including a `no_std` check (`--no-default-features`). The Linux stable job also checks the [pinned specification annex](https://github.com/OpenChargingTechnology/Whitepapers/tree/932880a27d37a1950fef5490889ef256f7bea908/MetrologicalCBOR/test-vectors). A separate job verifies warning-free compilation, `clippy`, `rustdoc` and crate packaging.
+CI runs on pushes to `master`, pull requests and manual dispatch across Linux (MSRV 1.75 and stable), Windows and macOS, including a `no_std` check (`--no-default-features`). The Linux stable job also checks the [pinned specification annex](https://github.com/OpenChargingTechnology/Whitepapers/tree/932880a27d37a1950fef5490889ef256f7bea908/MetrologicalCBOR/test-vectors). A separate job verifies warning-free compilation, `clippy`, `rustdoc` and crate packaging.
 
 Nightly runs at 03:47 UTC and on manual dispatch across Linux (stable and beta), Windows and macOS against the latest specification annex on `master` and 5,000 generated round-trip readings seeded by `MCBOR_SEED`.
 
