@@ -1,0 +1,58 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: '47 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Rust ${{ matrix.rust }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust: stable
+          - os: ubuntu-latest
+            rust: beta
+          - os: windows-latest
+            rust: stable
+          - os: macos-latest
+            rust: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install latest Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal
+          rustup default ${{ matrix.rust }}
+          rustc --version
+          cargo --version
+
+      - name: Fetch latest specification annex
+        uses: actions/checkout@v7
+        with:
+          repository: OpenChargingTechnology/Whitepapers
+          ref: master
+          path: specification
+          sparse-checkout: MetrologicalCBOR/test-vectors
+          persist-credentials: false
+
+      - name: Run unit, integration and doc tests (release)
+        run: cargo test --release --verbose
+
+      - name: Verify current annex and 5,000 generated round trips
+        run: cargo test --release --test annex -- --nocapture
+        env:
+          MCBOR_VECTORS: specification/MetrologicalCBOR/test-vectors
+          MCBOR_SEED: ${{ github.run_id }}
+          MCBOR_GENERATED_CASES: '5000'

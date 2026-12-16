@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Rust ${{ matrix.rust }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust: '1.75.0'
+          - os: ubuntu-latest
+            rust: stable
+          - os: windows-latest
+            rust: stable
+          - os: macos-latest
+            rust: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal
+          rustup default ${{ matrix.rust }}
+          rustc --version
+          cargo --version
+
+      - name: Run unit, integration and doc tests
+        run: cargo test --verbose
+
+      - name: Build release binary and test private unit probe
+        shell: bash
+        run: |
+          cargo build --release --locked 2>/dev/null || cargo build --release
+          ./target/release/mcbor-conformance --private-units
+
+      - name: Fetch the pinned specification annex
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        uses: actions/checkout@v7
+        with:
+          repository: OpenChargingTechnology/Whitepapers
+          ref: 932880a27d37a1950fef5490889ef256f7bea908
+          path: specification
+          sparse-checkout: MetrologicalCBOR/test-vectors
+          persist-credentials: false
+
+      - name: Verify the published specification vectors
+        if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
+        run: cargo test --test annex -- --nocapture
+        env:
+          MCBOR_VECTORS: specification/MetrologicalCBOR/test-vectors
+
+  lint-and-package:
+    name: Warnings, clippy, docs and crate package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust with clippy
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - name: Check compiler warnings
+        run: cargo check --all-targets
+        env:
+          RUSTFLAGS: -D warnings
+
+      - name: Run clippy
+        run: cargo clippy --all-targets
+
+      - name: Check documentation build
+        run: cargo doc --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+      - name: Verify crate packaging
+        run: cargo package --no-verify

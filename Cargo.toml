@@ -1,0 +1,21 @@
+[package]
+name = "metrological-cbor"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "Apache-2.0"
+description = "Exact measurement values, units and uncertainty in Metrological CBOR (tag 44252)"
+repository = "https://github.com/Vanaheimr/MetrologicalCBOR.RS"
+readme = "README.md"
+keywords = ["cbor", "metrology", "units", "uncertainty", "mcbor"]
+categories = ["encoding", "science"]
+
+[lib]
+name = "metrological_cbor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mcbor-conformance"
+path = "src/bin/mcbor-conformance.rs"
+
+[dependencies]
