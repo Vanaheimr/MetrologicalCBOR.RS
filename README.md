@@ -58,6 +58,95 @@ assert_eq!(
 assert_eq!(v.to_ascii(), "(230.00 +/-0.12) V, k=2");
 ```
 
+### GUM uncertainty & compound units with fractional exponents
+
+```rust
+use metrological_cbor::{
+    Decimal, Distribution, Measurement, Prefix, Uncertainty, Unit, UnitExponent, UnitExpr,
+    UnitFactor,
+};
+
+// Calibration certificate reading with full GUM uncertainty map
+let voltage = Measurement::new(
+    Decimal::parse("230.00").unwrap(),
+    Unit::Volt,
+    Prefix::None,
+    Some(
+        Uncertainty::new(
+            Decimal::parse("0.12").unwrap(),
+            Some(Decimal::from_int(2).unwrap()),
+            Some(Decimal::parse("0.95").unwrap()),
+            Some(Distribution::Normal),
+            Some(Decimal::from_int(45).unwrap()),
+        )
+        .unwrap(),
+    ),
+)
+.unwrap();
+assert_eq!(
+    voltage.to_text(),
+    "(230.00 ±0.12) V, k=2, p=0.95, dist=normal, ν=45"
+);
+
+// Compound unit with exact rational exponent (Pa·m^1/2)
+let unit = UnitExpr::product(vec![
+    UnitFactor::unit(Unit::Pascal),
+    UnitFactor::new(Unit::Meter, UnitExponent::rational(1, 2).unwrap()),
+])
+.unwrap();
+let toughness =
+    Measurement::new(Decimal::parse("12.30").unwrap(), unit, Prefix::None, None).unwrap();
+assert_eq!(toughness.to_text(), "12.30 Pa·m^1/2");
+```
+
+### Explicit SI prefix conversion & bounded decoding (`DecodeLimits`)
+
+```rust
+use metrological_cbor::{DecodeLimits, ErrorCode, Measurement, Prefix, UnitRegistry};
+
+// Value and uncertainty magnitude scale together; coverage factor k stays unchanged
+let reading = Measurement::parse("(1.230 ±0.010) kWh, k=2").unwrap();
+let in_wh = reading.to_prefix(Prefix::None).unwrap();
+assert_eq!(in_wh.to_text(), "(1230 ±10) Wh, k=2");
+
+// Enforce strict input-size and nesting budgets on untrusted wire bytes
+let wire = reading.to_cbor().unwrap();
+let limits = DecodeLimits {
+    max_input_bytes: Some(8),
+    max_depth: 16,
+    ..DecodeLimits::DEFAULT
+};
+let err = Measurement::from_cbor_with_options(&wire, &limits, true, UnitRegistry::standard())
+    .unwrap_err();
+assert_eq!(err.code, ErrorCode::Input);
+```
+
+### Typed `Document` roundtrip & RFC 8949 diagnostic notation
+
+```rust
+use metrological_cbor::{
+    decode, diagnostic, DecodeLimits, Document, ReadingMode, UnitRegistry,
+};
+
+let source = r#"{"meter":"DE-01","energy":"1.10 kWh","voltage":"(230.00 ±0.12) V, k=2"}"#;
+let doc = Document::from_json_with_options(
+    source,
+    ReadingMode::Auto,
+    &DecodeLimits::DEFAULT,
+    UnitRegistry::standard(),
+)
+.unwrap();
+
+let cbor_bytes = doc.to_cbor().unwrap();
+let value = decode(&cbor_bytes).unwrap();
+assert!(diagnostic(&value).contains("44252("));
+
+let round_tripped =
+    Document::from_cbor_with_options(&cbor_bytes, &DecodeLimits::DEFAULT, true, UnitRegistry::standard())
+        .unwrap();
+assert!(round_tripped.to_json().unwrap().contains("1.10 kWh"));
+```
+
 ### Schema-aware JSON conversion with RFC 6901 JSON Pointers
 
 ```rust

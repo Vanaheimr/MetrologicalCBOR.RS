@@ -43,3 +43,7 @@ pub use text::{
     render_tag_with_options, FormatOptions,
 };
 pub use units::{Distribution, Prefix, Unit};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct _ReadmeDoctests;
