@@ -13,7 +13,8 @@ use metrological_cbor::cbor::{
 };
 use metrological_cbor::errors::Result as McborResult;
 use metrological_cbor::json::{
-    from_json, from_json_value, from_json_with_options, to_json, to_json_string, ReadingMode,
+    from_json, from_json_value, from_json_with_options, to_json, to_json_string,
+    to_json_with_options, ReadingMode, ToJsonOptions,
 };
 use metrological_cbor::model::{canonical, Measurement};
 use metrological_cbor::registry::UnitRegistry;
@@ -21,9 +22,15 @@ use metrological_cbor::sha256::sha256_hex;
 use metrological_cbor::text::{parse_tag, render_tag};
 
 enum Observation {
+    JsonLimit,
     Ok(Vec<(&'static str, String)>),
-    Rejected { phase: &'static str, message: String },
-    Error { message: String },
+    Rejected {
+        phase: &'static str,
+        message: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 impl Observation {
@@ -56,6 +63,9 @@ impl Observation {
                 out.push('}');
                 out
             }
+            Observation::JsonLimit => {
+                r#"{"status":"rejected","phase":"toJson","code":"ERR_JSON_LIMIT_EXCEEDED","message":"JSON output limit exceeded"}"#.to_string()
+            }
             Observation::Rejected { phase, message } => format!(
                 "{{\"status\":\"rejected\",\"phase\":{},\"message\":{}}}",
                 to_json_string(phase),
@@ -69,7 +79,11 @@ impl Observation {
     }
 }
 
-fn check<T, R, A>(phase: &'static str, read: R, accepted: A) -> std::result::Result<Observation, String>
+fn check<T, R, A>(
+    phase: &'static str,
+    read: R,
+    accepted: A,
+) -> std::result::Result<Observation, String>
 where
     R: FnOnce() -> McborResult<T>,
     A: FnOnce(T) -> std::result::Result<Observation, String>,
@@ -133,8 +147,8 @@ fn observe(
         "values" | "coverage-factors" => {
             let hex = map_str(case, "hex").ok_or("missing hex")?;
             let data = from_hex(hex)?;
-            let decoded =
-                decode_with_options(&data, &DecodeLimits::DEFAULT, true).map_err(|e| e.to_string())?;
+            let decoded = decode_with_options(&data, &DecodeLimits::DEFAULT, true)
+                .map_err(|e| e.to_string())?;
             let reading = canonical(&decoded, reg).map_err(|e| e.to_string())?;
             let reencoded = encode(&reading).map_err(|e| e.to_string())?;
             let formatted = render_tag(&reading, reg).map_err(|e| e.to_string())?;
@@ -203,6 +217,28 @@ fn observe(
             let json = map_str(case, "json").ok_or("missing json")?;
             results.push(("toCbor".to_string(), convert_json(json, ReadingMode::Auto)?));
         }
+        "json-limits" => {
+            let data = from_hex(map_str(case, "cborHex").ok_or("missing cborHex")?)?;
+            let item = decode(&data).map_err(|e| e.to_string())?;
+            let Some(CborValue::Int(n)) = map_get(case, "maxOutputLength") else {
+                return Err("missing maxOutputLength".into());
+            };
+            let options = ToJsonOptions {
+                max_output_length: n
+                    .to_u64()
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or("invalid maxOutputLength")?,
+                ..Default::default()
+            };
+            let obs = match to_json_with_options(&item, &options, reg) {
+                Ok(text) => Observation::ok_json(text),
+                Err(e) if e.code == metrological_cbor::ErrorCode::JsonLimit => {
+                    Observation::JsonLimit
+                }
+                Err(e) => return Err(e.to_string()),
+            };
+            results.push(("toJson".to_string(), obs));
+        }
         "documents" | "json-tags" | "json-escapes" => {
             if suite == "json-escapes" && map_str(case, "direction") == Some("read") {
                 let json = map_str(case, "json").ok_or("missing json")?;
@@ -257,8 +293,9 @@ fn run_private_units() -> std::result::Result<(), String> {
         if Measurement::from_cbor(&wire).is_ok() {
             return Err("default registry decoded private unit".to_string());
         }
-        let decoded = Measurement::from_cbor_with_options(&wire, &DecodeLimits::DEFAULT, true, &reg)
-            .map_err(|e| e.to_string())?;
+        let decoded =
+            Measurement::from_cbor_with_options(&wire, &DecodeLimits::DEFAULT, true, &reg)
+                .map_err(|e| e.to_string())?;
         if decoded.to_text() != format!("5 {symbol}") {
             return Err(format!("unexpected text: {}", decoded.to_text()));
         }
@@ -403,9 +440,7 @@ fn peak_working_set_bytes() -> Option<u64> {
         pagefile_usage: 0,
         peak_pagefile_usage: 0,
     };
-    let ok = unsafe {
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb)
-    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     if ok != 0 {
         Some(counters.peak_working_set_size as u64)
     } else {

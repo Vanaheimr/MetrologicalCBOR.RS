@@ -192,6 +192,13 @@ assert_eq!(
 metrological-cbor = { version = "0.1", default-features = false }
 ```
 
+## JSON output limits
+
+`ToJsonOptions::max_output_length` defaults to 67,108,864 UTF-16 code units.
+The limit includes punctuation, escapes and all nested values. Zero permits
+no output. The writer returns `ErrorCode::JsonLimit` if it runs out of space.
+When specifying only some fields, include `..Default::default()` in the options.
+
 ## Building and testing
 
 ```sh

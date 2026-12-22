@@ -179,6 +179,8 @@ pub struct ToJsonOptions {
     pub floats: FloatMode,
     pub unknown_tags: UnknownTagMode,
     pub text: FormatOptions,
+    /// Maximum UTF-16 code units in the complete JSON text, including escapes.
+    pub max_output_length: usize,
     pub max_depth: usize,
 }
 
@@ -190,6 +192,7 @@ impl Default for ToJsonOptions {
             floats: FloatMode::Number,
             unknown_tags: UnknownTagMode::Error,
             text: FormatOptions::default(),
+            max_output_length: 64 * 1024 * 1024,
             max_depth: DecodeLimits::DEFAULT.max_depth,
         }
     }
@@ -212,9 +215,35 @@ pub fn to_json_with_options(
     options: &ToJsonOptions,
     registry: &UnitRegistry,
 ) -> Result<String> {
-    let mut out = String::new();
+    let mut out = JsonOutput {
+        text: String::new(),
+        remaining: options.max_output_length,
+    };
     write_json(item, options, registry, 0, &mut out)?;
-    Ok(out)
+    Ok(out.text)
+}
+
+// All branches, including escaped strings, write through one budget.
+struct JsonOutput {
+    text: String,
+    remaining: usize,
+}
+
+impl core::fmt::Write for JsonOutput {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let units = if text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        };
+        self.remaining = self.remaining.checked_sub(units).ok_or(core::fmt::Error)?;
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+
+fn output_limit(_: core::fmt::Error) -> Error {
+    Error::new(ErrorCode::JsonLimit, "JSON output limit exceeded")
 }
 
 fn write_json(
@@ -222,22 +251,24 @@ fn write_json(
     options: &ToJsonOptions,
     registry: &UnitRegistry,
     depth: usize,
-    out: &mut String,
+    out: &mut JsonOutput,
 ) -> Result<()> {
+    use core::fmt::Write;
     if depth > options.max_depth {
         return Err(Error::new(ErrorCode::Depth, "JSON depth limit"));
     }
     match item {
         CborValue::Null => {
-            out.push_str("null");
+            out.write_str("null").map_err(output_limit)?;
             Ok(())
         }
         CborValue::Bool(b) => {
-            out.push_str(if *b { "true" } else { "false" });
+            out.write_str(if *b { "true" } else { "false" })
+                .map_err(output_limit)?;
             Ok(())
         }
         CborValue::Int(n) => {
-            out.push_str(&n.to_string());
+            out.write_str(&n.to_string()).map_err(output_limit)?;
             Ok(())
         }
         CborValue::Float(v) => {
@@ -251,31 +282,31 @@ fn write_json(
                 return Err(Error::new(ErrorCode::Json, "non-finite float"));
             }
             if v.to_bits() == (-0.0f64).to_bits() {
-                out.push_str("-0.0");
+                out.write_str("-0.0").map_err(output_limit)?;
                 return Ok(());
             }
             let s = v.to_string();
-            out.push_str(&s);
+            out.write_str(&s).map_err(output_limit)?;
             if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-                out.push_str(".0");
+                out.write_str(".0").map_err(output_limit)?;
             }
             Ok(())
         }
         CborValue::Text(s) => {
-            write_json_string(s, out);
+            write_escaped(s, out).map_err(output_limit)?;
             Ok(())
         }
         CborValue::Bytes(b) => match options.bytes {
             BytesEncoding::Base64Url => {
-                write_json_string(&base64url_encode(b), out);
+                write_escaped(&base64url_encode(b), out).map_err(output_limit)?;
                 Ok(())
             }
             BytesEncoding::Base64 => {
-                write_json_string(&base64_encode(b), out);
+                write_escaped(&base64_encode(b), out).map_err(output_limit)?;
                 Ok(())
             }
             BytesEncoding::Hex => {
-                write_json_string(&to_hex_lower(b), out);
+                write_escaped(&to_hex_lower(b), out).map_err(output_limit)?;
                 Ok(())
             }
             BytesEncoding::Error => Err(Error::new(
@@ -284,18 +315,18 @@ fn write_json(
             )),
         },
         CborValue::Array(items) => {
-            out.push('[');
+            out.write_char('[').map_err(output_limit)?;
             for (i, v) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_char(',').map_err(output_limit)?;
                 }
                 write_json(v, options, registry, depth + 1, out)?;
             }
-            out.push(']');
+            out.write_char(']').map_err(output_limit)?;
             Ok(())
         }
         CborValue::Map(entries) => {
-            out.push('{');
+            out.write_char('{').map_err(output_limit)?;
             let mut seen: BTreeSet<String> = BTreeSet::new();
             for (i, (k, v)) in entries.iter().enumerate() {
                 let key_str = map_key_text(k, options.map_keys)?;
@@ -303,30 +334,31 @@ fn write_json(
                     return Err(Error::new(ErrorCode::DuplicateKey, "duplicate JSON key"));
                 }
                 if i > 0 {
-                    out.push(',');
+                    out.write_char(',').map_err(output_limit)?;
                 }
-                write_json_string(&key_str, out);
-                out.push(':');
+                write_escaped(&key_str, out).map_err(output_limit)?;
+                out.write_char(':').map_err(output_limit)?;
                 write_json(v, options, registry, depth + 1, out)?;
             }
-            out.push('}');
+            out.write_char('}').map_err(output_limit)?;
             Ok(())
         }
         CborValue::Tag(tag, inner) => match *tag {
             4 => {
                 let (coeff, exp) = extract_wire_decimal_parts(item, true)?;
-                out.push_str(&format_decimal_parts(&coeff, exp));
+                out.write_str(&format_decimal_parts(&coeff, exp))
+                    .map_err(output_limit)?;
                 Ok(())
             }
             METROLOGICAL_TAG => {
                 let text = render_tag_with_options(item, registry, options.text)?;
-                write_json_string(&text, out);
+                write_escaped(&text, out).map_err(output_limit)?;
                 Ok(())
             }
             55799 => write_json(inner, options, registry, depth + 1, out),
             1 => {
                 let iso = format_epoch(inner)?;
-                write_json_string(&iso, out);
+                write_escaped(&iso, out).map_err(output_limit)?;
                 Ok(())
             }
             37 => {
@@ -336,20 +368,20 @@ fn write_json(
                 if b.len() != 16 {
                     return Err(Error::new(ErrorCode::Json, "unsupported tag"));
                 }
-                write_json_string(&format_uuid(b), out);
+                write_escaped(&format_uuid(b), out).map_err(output_limit)?;
                 Ok(())
             }
             0 | 32 | 33 | 34 | 36 => {
                 let CborValue::Text(s) = inner.as_ref() else {
                     return Err(Error::new(ErrorCode::Json, "unsupported tag"));
                 };
-                write_json_string(s, out);
+                write_escaped(s, out).map_err(output_limit)?;
                 Ok(())
             }
             _ => match options.unknown_tags {
                 UnknownTagMode::Error => Err(Error::new(ErrorCode::Json, "unsupported tag")),
                 UnknownTagMode::Diagnostic => {
-                    write_json_string(&diagnostic(item), out);
+                    write_escaped(&diagnostic(item), out).map_err(output_limit)?;
                     Ok(())
                 }
             },
@@ -384,24 +416,27 @@ pub fn to_json_string(s: &str) -> String {
 }
 
 pub(crate) fn write_json_string(s: &str, out: &mut String) {
-    out.push('"');
+    write_escaped(s, out).expect("writing to a String is infallible");
+}
+
+fn write_escaped(s: &str, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_char('"')?;
     for ch in s.chars() {
         match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
+            '"' => out.write_str("\\\""),
+            '\\' => out.write_str("\\\\"),
+            '\u{0008}' => out.write_str("\\b"),
+            '\u{000C}' => out.write_str("\\f"),
+            '\n' => out.write_str("\\n"),
+            '\r' => out.write_str("\\r"),
+            '\t' => out.write_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use core::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                write!(out, "\\u{:04x}", c as u32)
             }
-            c => out.push(c),
-        }
+            c => out.write_char(c),
+        }?;
     }
-    out.push('"');
+    out.write_char('"')
 }
 
 /// Round a non-negative finite `f64` (< 2^64) to nearest integer, halves away from zero (`no_std`).

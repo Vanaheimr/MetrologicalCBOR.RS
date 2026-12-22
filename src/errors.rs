@@ -29,6 +29,7 @@ pub enum ErrorCode {
     Uncertainty,
     Text,
     Json,
+    JsonLimit,
 }
 
 impl ErrorCode {
@@ -57,6 +58,7 @@ impl ErrorCode {
             Self::Uncertainty => "invalid_uncertainty",
             Self::Text => "invalid_text",
             Self::Json => "invalid_json",
+            Self::JsonLimit => "json_output_limit",
         }
     }
 }
