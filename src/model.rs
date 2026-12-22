@@ -468,7 +468,8 @@ pub struct Measurement {
     value: Decimal,
     unit: UnitExpr,
     prefix: Prefix,
-    uncertainty: Option<Uncertainty>,
+    // Keep the optional uncertainty fields out of every inline DocumentValue.
+    uncertainty: Option<Box<Uncertainty>>,
     registry: UnitRegistry,
 }
 
@@ -506,7 +507,7 @@ impl Measurement {
             value,
             unit,
             prefix,
-            uncertainty,
+            uncertainty: uncertainty.map(Box::new),
             registry,
         })
     }
@@ -524,7 +525,7 @@ impl Measurement {
     }
 
     pub fn uncertainty(&self) -> Option<&Uncertainty> {
-        self.uncertainty.as_ref()
+        self.uncertainty.as_deref()
     }
 
     pub fn registry(&self) -> &UnitRegistry {
@@ -650,7 +651,7 @@ impl Measurement {
             value,
             unit,
             prefix,
-            uncertainty,
+            uncertainty: uncertainty.map(Box::new),
             registry: registry.clone(),
         })
     }
@@ -742,7 +743,7 @@ impl Measurement {
             value: new_val,
             unit: self.unit.clone(),
             prefix,
-            uncertainty: new_unc,
+            uncertainty: new_unc.map(Box::new),
             registry: self.registry.clone(),
         })
     }

@@ -449,7 +449,7 @@ fn take_number_prefix(s: &str) -> Result<(&str, &str)> {
 
 fn split_unit_factors(expr: &str) -> Result<Vec<&str>> {
     let mut out = Vec::new();
-    for raw in expr.split(|c| c == '·' || c == '*') {
+    for raw in expr.split(['·', '*']) {
         let tok = raw.trim();
         if tok.is_empty() {
             return Err(Error::new(ErrorCode::Unit, "empty unit factor"));

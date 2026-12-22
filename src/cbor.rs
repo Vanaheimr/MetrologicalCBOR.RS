@@ -315,7 +315,7 @@ impl<'a> Reader<'a> {
                     }
                     Ok(CborValue::Simple(v))
                 }
-                25 | 26 | 27 => {
+                25..=27 => {
                     let val = match ai {
                         25 => {
                             let b = self.take(2)?;
