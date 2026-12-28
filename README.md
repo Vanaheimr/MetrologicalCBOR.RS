@@ -234,6 +234,8 @@ MCBOR_GENERATED_CASES=5000 \
 cargo test --release --test annex -- --nocapture
 ```
 
+In both workflows macOS is a run of its own, with its own run ID and therefore its own `MCBOR_SEED`. If GitHub has no macOS runner free, it is skipped with a warning. A failure on macOS still fails the workflow.
+
 ## License
 
 [Apache License 2.0](LICENSE)

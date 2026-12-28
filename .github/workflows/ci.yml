@@ -5,34 +5,39 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Leave empty. Set by the macos job, the commit to build on macOS only.
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ inputs.macos && format('macos-{0}', inputs.macos) || github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
+    # macOS is not part of a normal run. The macos job starts it as a run of its
+    # own, with the commit in inputs.macos.
     name: Rust ${{ matrix.rust }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            rust: '1.75.0'
-          - os: ubuntu-latest
-            rust: stable
-          - os: windows-latest
-            rust: stable
-          - os: macos-latest
-            rust: stable
+        include: >-
+          ${{ fromJSON(inputs.macos
+          && '[{ "os": "macos-latest",   "rust": "stable" }]'
+          || '[{ "os": "ubuntu-latest",  "rust": "1.75.0" },
+               { "os": "ubuntu-latest",  "rust": "stable" },
+               { "os": "windows-latest", "rust": "stable" }]') }}
     steps:
       - uses: actions/checkout@v7
         with:
+          # Empty in a normal run, which means the commit of the run.
+          ref: ${{ inputs.macos }}
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -74,6 +79,7 @@ jobs:
 
   lint-and-package:
     name: Warnings, clippy, docs and crate package
+    if: ${{ !inputs.macos }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -102,3 +108,13 @@ jobs:
 
       - name: Verify crate packaging
         run: cargo package --no-verify
+
+  macos:
+    # GitHub does not always have a macOS runner free. Then macOS is skipped with
+    # a warning; a macOS job that ran and failed fails this one.
+    if: ${{ !inputs.macos }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/macos-if-available.yml
+    with:
+      workflow: ci.yml

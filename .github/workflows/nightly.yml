@@ -4,30 +4,35 @@ on:
   schedule:
     - cron: '47 3 * * *'
   workflow_dispatch:
+    inputs:
+      macos:
+        description: Leave empty. Set by the macos job, the commit to build on macOS only.
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    # macOS is not part of a normal run. The macos job starts it as a run of its
+    # own, with the commit in inputs.macos.
     name: Rust ${{ matrix.rust }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            rust: stable
-          - os: ubuntu-latest
-            rust: beta
-          - os: windows-latest
-            rust: stable
-          - os: macos-latest
-            rust: stable
+        include: >-
+          ${{ fromJSON(inputs.macos
+          && '[{ "os": "macos-latest",   "rust": "stable" }]'
+          || '[{ "os": "ubuntu-latest",  "rust": "stable" },
+               { "os": "ubuntu-latest",  "rust": "beta" },
+               { "os": "windows-latest", "rust": "stable" }]') }}
     steps:
       - uses: actions/checkout@v7
         with:
+          # Empty in a normal run, which means the commit of the run.
+          ref: ${{ inputs.macos }}
           persist-credentials: false
 
       - name: Install latest Rust toolchain
@@ -56,3 +61,13 @@ jobs:
           MCBOR_VECTORS: specification/MetrologicalCBOR/test-vectors
           MCBOR_SEED: ${{ github.run_id }}
           MCBOR_GENERATED_CASES: '5000'
+
+  macos:
+    # GitHub does not always have a macOS runner free. Then macOS is skipped with
+    # a warning; a macOS job that ran and failed fails this one.
+    if: ${{ !inputs.macos }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/macos-if-available.yml
+    with:
+      workflow: nightly.yml
