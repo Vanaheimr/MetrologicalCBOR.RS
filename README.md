@@ -1,7 +1,8 @@
 # Metrological CBOR for Rust
 
-[![CI](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/ci.yml)
-[![Nightly](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/nightly.yml/badge.svg?branch=master)](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/nightly.yml)
+[![CI](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/ci.yml?query=branch%3Amaster+event%3Apush)
+[![Nightly](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/nightly.yml/badge.svg?branch=master&event=schedule)](https://github.com/Vanaheimr/MetrologicalCBOR.RS/actions/workflows/nightly.yml?query=branch%3Amaster+event%3Aschedule)
+[![Conformance CI](https://github.com/Vanaheimr/MCBORConformanceTests/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/Vanaheimr/MCBORConformanceTests/actions/workflows/ci.yml?query=branch%3Amaster+event%3Apush)
 [![Rust 1.75+](https://img.shields.io/badge/Rust-1.75%2B-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
